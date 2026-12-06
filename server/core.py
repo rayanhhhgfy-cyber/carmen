@@ -1620,6 +1620,282 @@ class StreamTarget(NamedTuple):
     client: str | None
 
 
+# ── Direct InnerTube stream resolution (Spotless-style) ────────────────────
+#
+# Spotless (fjenn/spotless-publik) uses no extraction server at all: it
+# calls YouTube Music's InnerTube ``/player`` endpoint directly with
+# rotating client identities and takes the first playable response that
+# carries a direct audio URL, falling back to rustypipe. The piece that
+# makes it work from a datacenter IP is the ``visitorData`` — fetched from
+# music.youtube.com and sent in the player context. Without it every
+# client answers UNPLAYABLE ("Sign in to confirm you're not a bot");
+# with it, VISIONOS answers OK with direct audio URLs — verified live
+# from a datacenter IP on 2026-12-06 for Fairuz "Kifak Inta"
+# (RYUsdVmMxxc), the song that 502s through the yt-dlp ladder.
+# Client identities copied from Spotless's ``clients.json`` (themselves
+# copied from Metrolist's ``YouTubeClient.kt``).
+_INNERTUBE_BASE = "https://music.youtube.com/youtubei/v1/"
+_INNERTUBE_ORIGIN = "https://music.youtube.com"
+
+# (name, version, numeric client id, user agent, extra client fields).
+# Order matters: VISIONOS is tried first — it is the client that verified
+# working with direct URLs. WEB_REMIX is last: web clients need PO tokens
+# plus a signature timestamp, which this resolver does not generate.
+_INNERTUBE_CLIENTS: tuple[dict, ...] = (
+    {
+        "name": "VISIONOS",
+        "version": "0.1",
+        "client_id": "101",
+        "user_agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 "
+            "Safari/605.1.15"
+        ),
+        "extra": {
+            "osName": "visionOS",
+            "osVersion": "1.3.21O771",
+            "deviceMake": "Apple",
+            "deviceModel": "RealityDevice14,1",
+        },
+    },
+    {
+        "name": "TVHTML5_SIMPLY",
+        "version": "1.0",
+        "client_id": "75",
+        "user_agent": (
+            "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold "
+            "(unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"
+        ),
+        "extra": {},
+    },
+    {
+        "name": "WEB_REMIX",
+        "version": "1.20260213.01.00",
+        "client_id": "67",
+        "user_agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) "
+            "Gecko/20100101 Firefox/140.0"
+        ),
+        "extra": {},
+    },
+)
+
+# visitorData is what separates a real session from a bot probe: it is
+# fetched once and reused until it goes stale (or a player call fails,
+# which refreshes it). Kept in memory only, never on disk.
+_cached_visitor_data: str | None = None
+_cached_visitor_data_at: float = 0.0
+_visitor_data_ttl = 30 * 60  # 30 minutes
+_VISITOR_DATA_RE = re.compile(r'"visitorData"\s*:\s*"([^"]+)"')
+
+
+def _fetch_visitor_data() -> str:
+    """
+    Fetch a fresh ``visitorData`` token from YouTube Music.
+
+    First a plain GET of the homepage (what Spotless does); if the page
+    carries no token, a WEB_REMIX search call, whose JSON response always
+    embeds one. Raises on failure — the caller falls through to yt-dlp.
+    """
+    headers = {
+        "User-Agent": _INNERTUBE_CLIENTS[2]["user_agent"],
+        "Accept": "text/html,application/json",
+    }
+    req = Request(
+        "https://music.youtube.com/",
+        headers={**headers, "Accept-Language": "en-US,en;q=0.9"},
+    )
+    try:
+        with urlopen(req, timeout=8) as resp:
+            page = resp.read().decode("utf-8", "replace")
+        match = _VISITOR_DATA_RE.search(page)
+        if match:
+            return match.group(1)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("InnerTube visitorData homepage fetch failed: %s", exc)
+    # Fallback: a search response embeds visitorData in its JSON.
+    body = json.dumps(
+        {
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": _INNERTUBE_CLIENTS[2]["version"],
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+            "query": "music",
+        }
+    ).encode()
+    req = Request(
+        _INNERTUBE_BASE + "search?prettyPrint=false",
+        data=body,
+        headers={**headers, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(req, timeout=8) as resp:
+        payload = resp.read().decode("utf-8", "replace")
+    match = _VISITOR_DATA_RE.search(payload)
+    if not match:
+        raise ValueError("InnerTube: no visitorData in search response")
+    return match.group(1)
+
+
+def _visitor_data(force_refresh: bool = False) -> str:
+    """Cached visitorData, refreshed when stale or on demand."""
+    global _cached_visitor_data, _cached_visitor_data_at
+    with _download_guard:
+        cached, at = _cached_visitor_data, _cached_visitor_data_at
+    if not force_refresh and cached and time.time() - at < _visitor_data_ttl:
+        return cached
+    fresh = _fetch_visitor_data()
+    with _download_guard:
+        _cached_visitor_data, _cached_visitor_data_at = fresh, time.time()
+    return fresh
+
+
+def _innertube_player(video_id: str, client: dict, visitor_data: str) -> dict:
+    """POST one InnerTube ``/player`` call and return the parsed JSON."""
+    context_client = {
+        "clientName": client["name"],
+        "clientVersion": client["version"],
+        "hl": "en",
+        "gl": "US",
+        "visitorData": visitor_data,
+        **client["extra"],
+    }
+    body = json.dumps(
+        {"context": {"client": context_client}, "videoId": video_id}
+    ).encode()
+    req = Request(
+        _INNERTUBE_BASE + "player?prettyPrint=false",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Origin": _INNERTUBE_ORIGIN,
+            "Referer": _INNERTUBE_ORIGIN + "/",
+            "User-Agent": client["user_agent"],
+            "X-YouTube-Client-Name": client["client_id"],
+            "X-YouTube-Client-Version": client["version"],
+        },
+        method="POST",
+    )
+    with urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read())
+
+
+def _pick_innertube_audio(streaming_data: dict) -> tuple[str, int] | None:
+    """
+    Best direct audio URL in a ``/player`` response, or None.
+
+    Only formats carrying a plain ``url`` count — ciphered ones
+    (``signatureCipher``) need the player-JS decipher step, which this
+    resolver deliberately does not reimplement (that is yt-dlp's job, one
+    tier down). itag 140 (m4a 128k) is preferred for player compatibility;
+    otherwise the highest-bitrate direct audio format wins.
+    """
+    formats = (streaming_data.get("adaptiveFormats") or []) + (
+        streaming_data.get("formats") or []
+    )
+    audio = [
+        f
+        for f in formats
+        if str(f.get("mimeType") or "").startswith("audio/") and f.get("url")
+    ]
+    if not audio:
+        return None
+    for fmt in audio:
+        if fmt.get("itag") == 140:
+            return fmt["url"], 140
+    best = max(audio, key=lambda f: int(f.get("bitrate") or 0))
+    return best["url"], int(best.get("itag") or 0)
+
+
+def resolve_stream_url_innertube(video_id: str, skip: set | None = None) -> StreamTarget:
+    """
+    Resolve a direct CDN URL for *video_id* via InnerTube — the main
+    stream tier (see the section header above).
+
+    Walks :data:`_INNERTUBE_CLIENTS` in order with the cached visitorData
+    and returns the first playable response with a direct audio URL. A
+    bot-checked answer (UNPLAYABLE / no audio) moves to the next client;
+    when every client fails, the visitorData is refreshed once and the
+    first client is retried, because a stale token is the common cause.
+
+    :param skip: InnerTube client labels (``innertube:<NAME>``) whose URL
+                 the CDN already rejected for this request
+    :raises DurationLimitExceeded: if the track is longer than one hour
+    :raises ValueError: if no client produced a direct audio URL
+    """
+    skip = skip or set()
+    last_error: Exception | None = None
+    for attempt in (False, True):  # second pass = after a visitorData refresh
+        visitor_data = _visitor_data(force_refresh=attempt)
+        for client in _INNERTUBE_CLIENTS:
+            label = f"innertube:{client['name'].lower()}"
+            if label in skip:
+                continue
+            try:
+                resp = _innertube_player(video_id, client, visitor_data)
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                log.debug(
+                    "InnerTube /player failed for %s via %s: %s",
+                    video_id,
+                    client["name"],
+                    exc,
+                )
+                continue
+            status = (resp.get("playabilityStatus") or {}).get("status")
+            if status != "OK":
+                reason = (resp.get("playabilityStatus") or {}).get("reason") or status
+                last_error = ValueError(f"InnerTube {client['name']}: {reason}")
+                log.debug(
+                    "InnerTube /player not playable for %s via %s: %s",
+                    video_id,
+                    client["name"],
+                    reason,
+                )
+                continue
+            picked = _pick_innertube_audio(resp.get("streamingData") or {})
+            if picked is None:
+                last_error = ValueError(
+                    f"InnerTube {client['name']}: no direct audio format"
+                )
+                continue
+            url, itag = picked
+            details = resp.get("videoDetails") or {}
+            try:
+                seconds = int(details.get("lengthSeconds") or 0)
+            except (TypeError, ValueError):
+                seconds = 0
+            if seconds and seconds > MAX_DURATION_SECONDS:
+                raise DurationLimitExceeded(video_id, seconds)
+            log.info(
+                "InnerTube resolved %s via %s (itag %s)",
+                video_id,
+                client["name"],
+                itag,
+            )
+            return StreamTarget(
+                url,
+                {
+                    "User-Agent": client["user_agent"],
+                    "Origin": _INNERTUBE_ORIGIN,
+                    "Referer": _INNERTUBE_ORIGIN + "/",
+                },
+                label,
+            )
+        if attempt:
+            break
+        # Every client failed on the first pass: the visitorData may be
+        # stale — refresh it once and retry the clients.
+        log.debug("InnerTube: all clients failed for %s, refreshing visitorData", video_id)
+    raise last_error or ValueError(
+        f"InnerTube could not resolve a stream URL for {video_id}"
+    )
+
+
 def resolve_stream_url(
     video_id: str,
     skip: set | None = None,
@@ -1634,12 +1910,16 @@ def resolve_stream_url(
     entirely — that is the difference between a ~200ms and a multi second
     start.
 
-    A terminal failure (every player client refused) is memoized for a few
-    minutes — see :func:`_stream_failure` — so the retry burst of a failing
-    play answers instantly instead of re-running the whole ladder.
+    The main tier is the direct InnerTube resolver
+    (:func:`resolve_stream_url_innertube`); the yt-dlp player-client ladder
+    below is the first fallback. A terminal failure (every tier refused) is
+    memoized for a few minutes — see :func:`_stream_failure` — so the retry
+    burst of a failing play answers instantly instead of re-running the
+    whole ladder.
 
     :param skip: player clients to leave out (a client whose URL the CDN
-                 already answered with ``403``)
+                 already answered with ``403``) — InnerTube clients are
+                 named ``innertube:<name>`` and skipped the same way
     :param failed: optional set that receives every player client whose
                    *extraction* failed — a full download would only repeat
                    the very same extraction, so the caller can skip them
@@ -1655,6 +1935,26 @@ def resolve_stream_url(
     memoized = _stream_failure(video_id)
     if memoized is not None:
         raise memoized
+
+    # Main tier: direct InnerTube (fast, one POST per client). When it
+    # answers, the URL is cached exactly like a ladder URL below, so the
+    # relay and the download path both benefit.
+    try:
+        target = resolve_stream_url_innertube(video_id, skip)
+    except DurationLimitExceeded:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.debug("InnerTube tier failed for %s, falling back to yt-dlp: %s", video_id, exc)
+    else:
+        _forget_stream_failure(video_id)
+        with _download_guard:
+            _STREAM_URLS[video_id] = (
+                target.url,
+                dict(target.headers),
+                time.time() + get_stream_url_ttl(target.url),
+                target.client,
+            )
+        return target
 
     last_error: Exception | None = None
     permanent = 0
