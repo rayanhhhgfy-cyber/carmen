@@ -1,6 +1,6 @@
 //
 //  SettingsView.swift
-//  Carmen — server URL, appearance, lyrics, Live Activities, storage,
+//  Carmen — server URL, playback source, appearance, lyrics, Live Activities, storage,
 //  diagnostics and about. Presented either as a tab (4th tab, no Done) or
 //  as a sheet from the Library tab (with its own Done button).
 //
@@ -43,6 +43,21 @@ struct SettingsView: View {
                         "Default: \(SettingsStore.defaultBaseURL) — leave empty to use it. e.g. http://192.168.1.5:8000 for a LAN dev server."
                     )
                 }
+            }
+
+            Section {
+                Picker("Source", selection: $settings.playbackSourceMode) {
+                    ForEach(PlaybackSourceMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+            } header: {
+                Text("Playback")
+            } footer: {
+                Text(
+                    "Auto tries YouTube Music first and falls back to the Render relay. YouTube Music plays straight from YouTube Music with no relay. Render Relay always uses your Carmen server. Applies from the next song; downloaded songs always play from the device."
+                )
             }
 
             Section {

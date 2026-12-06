@@ -10,6 +10,7 @@
 import { useSyncExternalStore } from 'react';
 
 import { getSetting, setSetting } from '../db/repos/settings';
+import { normalizePlaybackSourceMode } from '../player/playbackSource';
 import type {
   AppSettings,
   ArtworkPlacement,
@@ -31,6 +32,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lyricsSize: 'default',
   karaokeWords: true,
   apiBase: '',
+  playbackSourceMode: 'auto',
   lowBatteryMode: false,
   animatedArtwork: true,
   animatedArtworkPlacement: 'default',
@@ -57,6 +59,7 @@ const KEYS: SettingsKey[] = [
   'lyricsSize',
   'karaokeWords',
   'apiBase',
+  'playbackSourceMode',
   'lowBatteryMode',
   'animatedArtwork',
   'animatedArtworkPlacement',
@@ -182,6 +185,8 @@ function coerce(key: SettingsKey, raw: string): AppSettings[SettingsKey] {
       return /^#[0-9a-f]{6}$/i.test(raw) ? raw : DEFAULT_SETTINGS.accent;
     case 'apiBase':
       return raw;
+    case 'playbackSourceMode':
+      return normalizePlaybackSourceMode(raw);
     default:
       return raw;
   }

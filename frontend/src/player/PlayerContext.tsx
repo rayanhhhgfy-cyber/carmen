@@ -8,6 +8,7 @@ import {
   useState,
   type ReactNode,
   type RefObject,
+  type SyntheticEvent,
 } from 'react';
 
 import { apiGet, fetchTrackMeta, streamFallbackUrl, streamUrl } from '../api';
@@ -21,7 +22,7 @@ import {
   type AudioSource,
 } from '../offline/source';
 import { emitTrayState, isTauri, onTrayAction } from '../platform/env';
-import { useSettings } from '../settings/store';
+import { getSettingsSnapshot, useSettings } from '../settings/store';
 import type {
   LyricsProvider,
   RepeatMode,
@@ -49,8 +50,27 @@ import { usePlaybackPersistence } from './persistence';
 import { useMediaSession } from '../services/mediaSession';
 import { getCachedDirectUrl, resolveDirectStreamUrl } from '../services/innertube';
 import { playbackSourceForAudioSource, type PlaybackSourceId } from './sourceLabel';
+import {
+  pickSyncRemoteSource,
+  shouldAttemptDirectResolve,
+} from './playbackSource';
 import { STALL_WATCHDOG_MS, isStalledLoad } from './stallWatchdog';
 import { useAdaptiveAccent } from '../theme/adaptiveAccent';
+import { AudioEngine, type GraphStatus } from './audioEngine';
+import {
+  clampCrossfade,
+  clampEqGain,
+  clampReverbAmount,
+  clampSpeed,
+  crossfadeGains,
+  eqGainsForPreset,
+  loadAudioSettings,
+  presetMatchingGains,
+  saveAudioSettings,
+  type AudioSettings,
+  type EqGains,
+  type EqPresetId,
+} from './audioSettings';
 
 /**
  * The best REMOTE source for a song, synchronously: a fresh direct
@@ -61,14 +81,24 @@ import { useAdaptiveAccent } from '../theme/adaptiveAccent';
  * effect below then tries the direct resolve in the background and
  * swaps to it when it wins before playback starts.
  *
+ * The Settings playback-source mode gates it (`playbackSource.ts`):
+ * Render Relay mode never looks at the direct cache, and YouTube
+ * Music mode falls back to the relay on the web (browsers block
+ * direct) — the mode is read fresh here, so a change applies from
+ * the next song without restarting anything.
+ *
  * Local sources (downloaded asset / Tauri stream cache) always sit
  * above this — callers check those first, so this only ever decides
  * between the two network legs.
  */
 function remoteSourceFor(videoId: string): AudioSource {
-  const direct = getCachedDirectUrl(videoId);
-  if (direct) return { url: direct.url, kind: 'innertube' };
-  return { url: streamUrl(videoId), kind: 'stream' };
+  const source = pickSyncRemoteSource(getSettingsSnapshot().playbackSourceMode, {
+    cachedDirectUrl: getCachedDirectUrl(videoId)?.url ?? null,
+    renderUrl: streamUrl(videoId),
+  });
+  // Every web mode ends on the relay leg, so the pick is never null
+  // here — the fallback only guards a future mode with no legs at all.
+  return source ?? { url: streamUrl(videoId), kind: 'stream' };
 }
 
 /** Whether a source is a live network stream (Render relay or direct InnerTube). */
@@ -77,8 +107,10 @@ function isRemoteSource(source: AudioSource): boolean {
 }
 
 /**
- * Playback engine: one <audio> element, a queue, shuffle/repeat, the
- * contextually related list and the enriched metadata of the active track.
+ * Playback engine: two <audio> elements with one active at a time (the
+ * second only plays during a crossfade — see `beginCrossfade`), a queue,
+ * shuffle/repeat, the contextually related list and the enriched metadata
+ * of the active track.
  *
  * Offline-first: when the song exists in the local library the element plays
  * the sandboxed file (asset protocol → blob → stream fallback chain), so a
@@ -100,8 +132,8 @@ export interface PlayerContextValue {
   buffering: boolean;
   /**
    * Which source the current song is actually playing from
-   * (`'downloaded'` | `'carmen'` | `'relay'`), or null when nothing is
-   * playing. The player indicator reads this —
+   * (`'downloaded'` | `'carmen'` | `'relay'` | `'direct'` | `'custom'`),
+   * or null when nothing is playing. The player indicator reads this —
    * the single source of truth, set everywhere `sourceRef` is set — so
    * the badge always names the source the element is on, including
    * after a fallback switch.
@@ -175,6 +207,39 @@ export interface SleepTimerContextValue {
 }
 
 const SleepTimerContext = createContext<SleepTimerContextValue | null>(null);
+
+/**
+ * Audio settings — deliberately **not** part of `PlayerContext`, for the
+ * same reason the playhead and sleep timer are separate: only the audio
+ * panel subscribes here, so an EQ slider drag repaints just that panel
+ * instead of every player consumer. See `player/audioSettings.ts` for
+ * the model and `player/audioEngine.ts` for the Web Audio graph; the
+ * driver effects live in this provider below.
+ */
+export interface AudioSettingsContextValue {
+  /** The current settings (persisted to localStorage on every change). */
+  settings: AudioSettings;
+  /** What the Web Audio graph is doing for the current track. */
+  graphStatus: GraphStatus;
+  /** Pick a preset (replaces the gains with the preset's curve). */
+  setEqPreset: (preset: EqPresetId) => void;
+  /** Move one band (marks the preset `custom` unless it matches one). */
+  setEqGain: (index: number, gain: number) => void;
+  /** Master EQ switch. */
+  setEqEnabled: (enabled: boolean) => void;
+  /** Playback speed, 0.5–2.0. */
+  setSpeed: (speed: number) => void;
+  /** Keep the pitch when the speed changes. */
+  setPreservePitch: (preserve: boolean) => void;
+  /** Reverb on/off. */
+  setReverbEnabled: (enabled: boolean) => void;
+  /** Reverb mix, 0–1. */
+  setReverbAmount: (amount: number) => void;
+  /** Crossfade between tracks, in seconds (`0` = off). */
+  setCrossfadeSeconds: (seconds: number) => void;
+}
+
+const AudioSettingsContext = createContext<AudioSettingsContextValue | null>(null);
 
 const HISTORY_LIMIT = 100;
 
@@ -252,6 +317,57 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    */
   const preloadRef = useRef<{ videoId: string; element: HTMLAudioElement } | null>(null);
 
+  // ── Audio controls (Phase 2) ─────────────────────────────────────────
+  // Two <audio> elements, one active at a time: the rendered element
+  // (`audioRef`) and a second rendered element (`spareAudioRef`) that
+  // only plays during a crossfade. `audioRef.current` is ALWAYS the
+  // active element — the crossfade adoption swaps it — so every existing
+  // reader (seek, MediaSession, sleep fade, watchdog) keeps working
+  // without knowing a second element exists. Both elements carry the
+  // same JSX handlers; each handler ignores events from the element
+  // that is not currently active (see the guards on the <audio> tags).
+  const spareAudioRef = useRef<HTMLAudioElement | null>(null);
+  /** The rendered <audio> element (audioRef is attached to it only while
+      it is the active one — adoption re-points audioRef at the spare). */
+  const renderedAudioRef = useRef<HTMLAudioElement | null>(null);
+  /**
+   * Ref callback for the rendered element: records it, and restores
+   * `audioRef` to it only while it is the active element — after an
+   * adoption the spare owns `audioRef` and a re-render must not steal
+   * it back. Stable identity, so React calls it once, on mount.
+   */
+  const renderedElementRef = useCallback((el: HTMLAudioElement | null) => {
+    renderedAudioRef.current = el;
+    if (el && activeElementIndexRef.current === 0) audioRef.current = el;
+  }, []);
+  /** 0 = the rendered element is active, 1 = the spare is active. */
+  const activeElementIndexRef = useRef<0 | 1>(0);
+  /** The Web Audio graph (EQ + reverb), created lazily by `ensure`. */
+  const audioEngineRef = useRef<AudioEngine | null>(null);
+  if (audioEngineRef.current === null) audioEngineRef.current = new AudioEngine();
+  /** The track a crossfade adoption already loaded — the load effect
+      must not re-point the element at it (see `adoptCrossfade`). The
+      full source is kept so the effect's `sourceRef` and badge agree
+      with the URL the element is actually on, even when the direct
+      resolve landed a better URL between the fade start and the swap. */
+  const adoptedRef = useRef<{ videoId: string; source: AudioSource } | null>(null);
+  /** In-flight crossfade, if any (see `beginCrossfade`). */
+  const crossfadeRef = useRef<{
+    from: HTMLAudioElement;
+    to: HTMLAudioElement;
+    track: Track;
+    outgoing: Track;
+    rest: Track[] | null;
+    startedAt: number;
+    timer: number;
+  } | null>(null);
+  /** videoId a crossfade was already armed for — one fade per track. */
+  const crossfadeArmedRef = useRef<string | null>(null);
+  /** Latest sleep-timer state for the crossfade tick (aborts on fade). */
+  const sleepTimerRef = useRef<SleepTimerState | null>(null);
+  /** Latest `handleTrackEnded` for the crossfade abort path. */
+  const handleTrackEndedRef = useRef<() => void>(() => {});
+
   const [current, setCurrent] = useState<Track | null>(null);
   const [meta, setMeta] = useState<TrackMeta | null>(null);
   const [queue, setQueue] = useState<Track[]>([]);
@@ -277,6 +393,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   /** Sleep timer (see `utils/sleepTimer.ts`): session-scoped, in-memory. */
   const [sleepTimer, setSleepTimerState] = useState<SleepTimerState>(IDLE_SLEEP_TIMER);
   const [sleepRemainingMs, setSleepRemainingMs] = useState<number | null>(null);
+  /**
+   * Audio settings (EQ / speed / reverb / crossfade): persisted per
+   * device in localStorage, unlike the session-scoped sleep timer.
+   */
+  const [audioSettings, setAudioSettingsState] = useState<AudioSettings>(() =>
+    loadAudioSettings(),
+  );
+  /** What the Web Audio graph is doing for the current track. */
+  const [graphStatus, setGraphStatus] = useState<GraphStatus>('bypassed');
   /** True once the startup restore finished — persistence starts then. */
   const [restored, setRestored] = useState(false);
 
@@ -291,6 +416,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // bytes stay in the HTTP cache, so the main element still picks them up.
   useEffect(() => {
     trackEndedRef.current = false;
+    crossfadeArmedRef.current = null;
     const stale = preloadRef.current;
     if (stale) {
       stale.element.pause();
@@ -299,6 +425,138 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       preloadRef.current = null;
     }
   }, [current?.videoId]);
+
+  // ── Audio settings driver (Phase 2) ──────────────────────────────────
+  // Persist on every change; the panel reads through `useAudioSettings`
+  // and never touches storage itself.
+  useEffect(() => {
+    saveAudioSettings(audioSettings);
+  }, [audioSettings]);
+
+  // Keep the crossfade tick's view of the sleep timer current.
+  useEffect(() => {
+    sleepTimerRef.current = sleepTimer;
+  }, [sleepTimer]);
+
+  const setEqPreset = useCallback((preset: EqPresetId) => {
+    // `custom` is derived from hand-moved bands, never picked — the
+    // picker only offers the eight real presets.
+    if (preset === 'custom') return;
+    setAudioSettingsState((previous) => ({
+      ...previous,
+      eqPreset: preset,
+      eqGains: eqGainsForPreset(preset),
+    }));
+  }, []);
+
+  const setEqGain = useCallback((index: number, gain: number) => {
+    setAudioSettingsState((previous) => {
+      const gains = [...previous.eqGains] as EqGains;
+      if (index < 0 || index >= gains.length) return previous;
+      gains[index] = clampEqGain(gain);
+      return { ...previous, eqGains: gains, eqPreset: presetMatchingGains(gains) };
+    });
+  }, []);
+
+  const setEqEnabled = useCallback((enabled: boolean) => {
+    setAudioSettingsState((previous) => ({ ...previous, eqEnabled: enabled }));
+  }, []);
+
+  const setSpeed = useCallback((speed: number) => {
+    setAudioSettingsState((previous) => ({ ...previous, speed: clampSpeed(speed) }));
+  }, []);
+
+  const setPreservePitch = useCallback((preserve: boolean) => {
+    setAudioSettingsState((previous) => ({ ...previous, preservePitch: preserve }));
+  }, []);
+
+  const setReverbEnabled = useCallback((enabled: boolean) => {
+    setAudioSettingsState((previous) => ({ ...previous, reverbEnabled: enabled }));
+  }, []);
+
+  const setReverbAmount = useCallback((amount: number) => {
+    setAudioSettingsState((previous) => ({
+      ...previous,
+      reverbAmount: clampReverbAmount(amount),
+    }));
+  }, []);
+
+  const setCrossfadeSeconds = useCallback((seconds: number) => {
+    setAudioSettingsState((previous) => ({
+      ...previous,
+      crossfadeSeconds: clampCrossfade(seconds),
+    }));
+  }, []);
+
+  /**
+   * Stop a crossfade in flight: the incoming element is parked, both
+   * volumes go back to full, and the end-of-song watchdog is re-armed
+   * so the normal advance still happens. Called from every manual
+   * track change (playTrack / previous / retry / stop) and from the
+   * fade's own failure paths — a fade must never outlive the track
+   * change that superseded it. If the outgoing element already ended
+   * while the fade was starting, the normal end-of-song advance runs
+   * instead of stranding the queue.
+   */
+  const abortCrossfade = useCallback(() => {
+    const fade = crossfadeRef.current;
+    if (!fade) return;
+    window.clearInterval(fade.timer);
+    crossfadeRef.current = null;
+    fade.to.pause();
+    fade.to.volume = 1;
+    fade.from.volume = 1;
+    trackEndedRef.current = false;
+    if (fade.from.ended) handleTrackEndedRef.current();
+  }, []);
+
+  /**
+   * Push the speed + pitch-preservation onto one element. `preservesPitch`
+   * is the standard property; the `webkit` alias covers older Safari.
+   * The rate survives `src` changes on the same element, but the driver
+   * re-asserts it on every track change and every settings change so a
+   * fresh element (crossfade adoption) never plays at the wrong speed.
+   */
+  const applySpeedTo = useCallback(
+    (audio: HTMLAudioElement | null) => {
+      if (!audio) return;
+      audio.playbackRate = audioSettings.speed;
+      if ('preservesPitch' in audio) {
+        audio.preservesPitch = audioSettings.preservePitch;
+      }
+      const legacy = audio as HTMLAudioElement & { webkitPreservesPitch?: boolean };
+      if ('webkitPreservesPitch' in audio) {
+        legacy.webkitPreservesPitch = audioSettings.preservePitch;
+      }
+    },
+    [audioSettings.speed, audioSettings.preservePitch],
+  );
+
+  // Speed driver: the active element follows the settings, on every
+  // change and on every track change (adoption included).
+  useEffect(() => {
+    applySpeedTo(audioRef.current);
+  }, [audioSettings.speed, audioSettings.preservePitch, current?.videoId, applySpeedTo]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Graph driver: the active element's current source follows the
+  // settings. The probe inside `ensure` is cached per URL, so a slider
+  // drag costs no network — only `apply` runs per tick. `playbackSource`
+  // changes on every source swap (blob / direct-URL), so the graph
+  // re-checks against the URL the element is actually on.
+  useEffect(() => {
+    const engine = audioEngineRef.current;
+    const audio = audioRef.current;
+    if (!engine || !audio) return undefined;
+    let cancelled = false;
+    void engine
+      .ensure(audio, sourceRef.current?.url ?? null, audioSettings)
+      .then((status) => {
+        if (!cancelled) setGraphStatus(status);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [audioSettings, playbackSource, current?.videoId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Startup restore ─────────────────────────────────────────────────────
   // Runs once: queue + current track + shuffle/repeat come back, and the
@@ -381,7 +639,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const togglePlay = useCallback(() => {
     const audio = audioRef.current;
     if (!audio || !current) return;
+    // Pausing mid-crossfade parks the incoming track too — a pause must
+    // silence the music, not just the element the button knows about.
+    abortCrossfade();
     if (audio.paused) {
+      // A tap gesture: the moment the AudioContext is allowed to start
+      // on iOS Safari. The graph stays suspended (silent) without it.
+      audioEngineRef.current?.resume();
       const attempt = audio.play();
       if (attempt)
         attempt.catch((playError: DOMException) =>
@@ -392,7 +656,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     } else {
       audio.pause();
     }
-  }, [current]);
+  }, [current, abortCrossfade]);
 
   // ── Sleep timer driver ────────────────────────────────────────────────
   // The machine lives in `utils/sleepTimer.ts`; this is the thin driver
@@ -602,6 +866,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const videoId = current?.videoId;
     const audio = audioRef.current;
     if (!videoId || !audio) return;
+    abortCrossfade();
     setError(null);
     const source =
       localAssetSource(videoId) ?? cachedStreamSource(videoId) ?? remoteSourceFor(videoId);
@@ -614,12 +879,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const attempt = audio.play();
     if (attempt) attempt.catch(() => setBuffering(false));
     if (isRemoteSource(source)) armWatchdog(source);
-  }, [current?.videoId, armWatchdog]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [current?.videoId, armWatchdog, abortCrossfade]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const playTrack = useCallback(
     (rawTrack: unknown, contextTracks: unknown[] | null = null, options: { openSheet?: boolean } = {}) => {
       const track = normalizeTrack(rawTrack);
       if (!track) return;
+      // A manual track change supersedes any fade in flight.
+      abortCrossfade();
 
       if (current && current.videoId === track.videoId) {
         // Pressing the song that is already active toggles it instead of
@@ -668,6 +935,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // the primed stream.
       const audio = audioRef.current;
       if (audio) {
+        // Same gesture gate as play() below: the graph may only start
+        // inside the tap on iOS Safari (see togglePlay).
+        audioEngineRef.current?.resume();
         const primed =
           localAssetSource(track.videoId) ??
           cachedStreamSource(track.videoId) ??
@@ -694,7 +964,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       if (options.openSheet) setSheetOpen(true);
     },
-    [current, togglePlay, retry, armWatchdog],
+    [current, togglePlay, retry, armWatchdog, abortCrossfade],
   );
 
   const playAll = useCallback(
@@ -832,6 +1102,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     // `remoteSourceFor` — the resolve also fills the URL cache), so the
     // next song starts on the direct leg instead of the Render relay.
     // A failed resolve just preloads the relay stream, as today.
+    // Render Relay mode never attempts a direct resolve — preload the
+    // relay stream straight away instead.
+    if (!shouldAttemptDirectResolve(getSettingsSnapshot().playbackSourceMode)) {
+      element.src = streamUrl(track.videoId);
+      element.load();
+      return;
+    }
     void resolveDirectStreamUrl(track.videoId).then((direct) => {
       const current = preloadRef.current;
       if (!current || current.videoId !== track.videoId || current.element !== element) return;
@@ -841,6 +1118,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [buildNext, repeat]);
 
   const previous = useCallback(() => {
+    abortCrossfade();
     const audio = audioRef.current;
     if (audio && audio.currentTime > 3) {
       seek(0);
@@ -859,7 +1137,184 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setElementDuration(0);
     resumeRef.current = null;
     setCurrent(last!);
-  }, [history, seek]);
+  }, [history, seek, abortCrossfade]);
+
+  /**
+   * Crossfade — the real overlap between two tracks (Phase 2).
+   *
+   * When the outgoing track has `crossfadeSeconds` left, the next track
+   * (from `buildNext`, same pick the natural advance would make) starts
+   * on the *other* element at volume 0, and the two volumes ramp in an
+   * equal-power curve (`crossfadeGains`) until the incoming track owns
+   * the sound — then the player adopts the incoming element as the
+   * active one (`audioRef` swaps) and the queue advances as if `next()`
+   * had run. The outgoing element becomes the spare for the next fade.
+   *
+   * Only automatic advances fade: a manual skip goes through
+   * `playTrack`, which aborts any fade first. Repeat-one never fades
+   * (same song), and an end-of-track sleep timer wins over the fade
+   * (fade-and-pause instead). A sleep fade that starts mid-fade aborts
+   * it, and a fade that cannot get its incoming track ready before the
+   * outgoing ends aborts back into the normal end-of-song advance —
+   * a failed fade is silence-free by construction, never a stuck queue.
+   */
+  const beginCrossfade = useCallback(
+    (track: Track, rest: Track[] | null) => {
+      const seconds = audioSettings.crossfadeSeconds;
+      if (seconds <= 0 || crossfadeRef.current) return;
+      if (repeat === 'one') return;
+      const timerState = sleepTimerRef.current;
+      if (timerState?.status === 'fading') return;
+      if (timerState?.status === 'counting' && timerState.option === 'end-of-track') return;
+      const outgoing = audioRef.current;
+      const outgoingTrack = current;
+      if (!outgoing || outgoing.paused || !outgoingTrack) return;
+      const incoming =
+        activeElementIndexRef.current === 0
+          ? spareAudioRef.current
+          : renderedAudioRef.current;
+      if (!incoming || incoming === outgoing) return;
+
+      const source =
+        localAssetSource(track.videoId) ??
+        cachedStreamSource(track.videoId) ??
+        remoteSourceFor(track.videoId);
+      if (source.kind === 'stream') void fillStreamCache(track.videoId);
+
+      // Block the end-of-song watchdog for the outgoing track: it would
+      // otherwise advance the queue a beat before the fade finishes and
+      // the fade would adopt a track the queue already left.
+      trackEndedRef.current = true;
+      crossfadeArmedRef.current = track.videoId;
+
+      incoming.volume = 0;
+      applySpeedTo(incoming);
+      incoming.src = source.url;
+      incoming.load();
+      const attempt = incoming.play();
+      if (attempt) {
+        attempt.catch(() => {
+          // The incoming track cannot start at all — hand the ending
+          // back to the watchdog instead of fading into silence.
+          abortCrossfade();
+        });
+      }
+      // No stall watchdog here: it keys off `sourceRef`, which still
+      // names the outgoing track until adoption. The readiness wait
+      // above is the stall guard for the fade, and the load effect arms
+      // the watchdog for the adopted track once the swap lands.
+
+      const fade = {
+        from: outgoing,
+        to: incoming,
+        track,
+        outgoing: outgoingTrack,
+        rest,
+        startedAt: Date.now(),
+        timer: 0,
+      };
+      crossfadeRef.current = fade;
+
+      // Wait for the incoming track to be actually audible before the
+      // ramp starts; a stream that never delivers a first byte aborts
+      // back to the normal advance instead of fading the outgoing out
+      // under a silent incoming track.
+      const waitForReady = () => {
+        if (crossfadeRef.current !== fade) return;
+        if (fade.from.ended) {
+          abortCrossfade();
+          return;
+        }
+        if (fade.to.readyState >= 3 || !fade.to.paused) {
+          startRamp();
+          return;
+        }
+        if (Date.now() - fade.startedAt > 3000) {
+          abortCrossfade();
+          return;
+        }
+        window.setTimeout(waitForReady, 100);
+      };
+
+      const startRamp = () => {
+        if (crossfadeRef.current !== fade) return;
+        fade.startedAt = Date.now();
+        fade.timer = window.setInterval(() => {
+          if (crossfadeRef.current !== fade) return;
+          // A sleep fade starting mid-crossfade owns the volume now.
+          if (sleepTimerRef.current?.status === 'fading') {
+            abortCrossfade();
+            return;
+          }
+          // The incoming track must actually be sounding before the
+          // swap — a play() rejected outside a gesture (autoplay policy)
+          // would otherwise adopt a paused element and strand the queue
+          // on a "playing" track that never sounds. Retry the play each
+          // tick; if the outgoing track already ended and the incoming
+          // one still will not start, give up and let the normal
+          // end-of-song advance run (abort does that when `from` ended).
+          if (fade.to.paused) {
+            const retryAttempt = fade.to.play();
+            if (retryAttempt) retryAttempt.catch(() => abortCrossfade());
+            if (fade.from.ended && Date.now() - fade.startedAt > 2000) {
+              abortCrossfade();
+            }
+            return;
+          }
+          const elapsed = Date.now() - fade.startedAt;
+          const progress = elapsed / (seconds * 1000);
+          // The outgoing track ended mid-fade (short song, slow stream):
+          // finish the swap now instead of ramping past the silence.
+          if (fade.from.ended || progress >= 1) {
+            adoptCrossfade(fade);
+            return;
+          }
+          const gains = crossfadeGains(progress);
+          fade.from.volume = gains.from;
+          fade.to.volume = gains.to;
+        }, 100);
+      };
+
+      // The swap: the incoming element becomes the player. The graph
+      // moves with it (same filters, new source node), the queue
+      // advances exactly as `next()` would, and the load effect sees
+      // the adoption ref and does NOT re-point the element — the song
+      // is already playing on it.
+      const adoptCrossfade = (done: typeof fade) => {
+        window.clearInterval(done.timer);
+        crossfadeRef.current = null;
+        done.from.pause();
+        done.from.volume = 1;
+        done.to.volume = 1;
+        activeElementIndexRef.current =
+          activeElementIndexRef.current === 0 ? 1 : 0;
+        audioRef.current = done.to;
+        audioEngineRef.current?.retarget(done.to);
+        adoptedRef.current = { videoId: done.track.videoId, source };
+        setHistory((previousHistory) =>
+          [done.outgoing, ...previousHistory].slice(0, HISTORY_LIMIT),
+        );
+        if (done.rest) setQueue(done.rest);
+        setError(null);
+        setMeta(null);
+        positionRef.current = 0;
+        setCurrentTime(0);
+        setElementDuration(done.to.duration || 0);
+        resumeRef.current = null;
+        trackEndedRef.current = false;
+        setCurrent(done.track);
+      };
+
+      waitForReady();
+    },
+    [
+      audioSettings.crossfadeSeconds,
+      repeat,
+      current,
+      applySpeedTo,
+      abortCrossfade,
+    ],
+  );
 
   const toggleShuffle = useCallback(() => {
     setShuffle((value) => {
@@ -888,6 +1343,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (!audio) return undefined;
 
     if (!current) {
+      abortCrossfade();
       audio.removeAttribute('src');
       audio.load();
       setIsPlaying(false);
@@ -906,7 +1362,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // the live stream only when the song is not on the device at all.
       // The live stream itself is direct InnerTube first (a URL resolved
       // earlier this session) and the Render relay second — see
-      // `remoteSourceFor` and the background swap below.
+      // `remoteSourceFor` and the background swap below — unless the
+      // Settings playback-source mode says otherwise (Render Relay mode
+      // never attempts direct; YouTube Music mode falls back to the
+      // relay on the web, where browsers block direct).
       //
       // The live stream starts SYNCHRONOUSLY (no await before play()): the
       // IndexedDB blob lookup is async, and awaiting it first lets the
@@ -919,7 +1378,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // Remote leg: a cached direct URL first, the Render relay otherwise
       // (see `remoteSourceFor`). The direct resolve itself runs below, in
       // the background, when the relay was picked.
-      const source: AudioSource = local ?? remoteSourceFor(current.videoId);
+      // A crossfade adoption already has this track playing on the
+      // element: the adopted source wins over a freshly computed one —
+      // the direct resolve may have landed a better URL between the fade
+      // start and the swap, and chasing it would restart the song the
+      // fade just delivered. The element keeps the adopted URL; the
+      // better URL is picked up for the *next* track, as usual.
+      const adoption = adoptedRef.current;
+      const adopted =
+        adoption !== null &&
+        adoption.videoId === current.videoId &&
+        !audio.error &&
+        (adoption.source.url === (local ?? remoteSourceFor(current.videoId)).url ||
+          !audio.paused);
+      if (adopted && adoption) adoptedRef.current = null;
+      const source: AudioSource = adopted && adoption ? adoption.source : (local ?? remoteSourceFor(current.videoId));
       if (cancelled) return;
       sourceRef.current = source;
       setPlaybackSource(playbackSourceForAudioSource(source));
@@ -940,7 +1413,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         matchesTapPrime(tapPrimeRef.current, current.videoId, source.url) &&
         !audio.error;
       if (primedByTap) tapPrimeRef.current = null;
-      const alreadyPrimed = primedByTap;
+      const alreadyPrimed = primedByTap || adopted;
       if (!alreadyPrimed) {
         audio.src = source.url;
         audio.load();
@@ -960,6 +1433,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           });
         }
         if (isRemoteSource(source)) armWatchdog(source);
+      } else if (adopted && isRemoteSource(source)) {
+        // The adopted track never got its stall watchdog (the fade arms
+        // none — see beginCrossfade), so arm it here against the source
+        // the element is actually on.
+        armWatchdog(source);
       }
       // Background blob check: only swap to the downloaded copy when the
       // stream has not started yet (still at 0 and not playing), so a
@@ -995,8 +1473,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // A failed resolve (CORS-blocked browser, bot-checked video) leaves
       // the relay stream playing, exactly as today; the resolve latches
       // "direct unavailable" for the session after a transport-level
-      // failure, so later songs skip straight to the relay.
-      if (source.kind === 'stream' && !primedByTap) {
+      // failure, so later songs skip straight to the relay. Render Relay
+      // mode skips this entirely — it never attempts a direct resolve.
+      if (
+        source.kind === 'stream' &&
+        !primedByTap &&
+        shouldAttemptDirectResolve(getSettingsSnapshot().playbackSourceMode)
+      ) {
         const direct = await resolveDirectStreamUrl(current.videoId);
         if (
           direct &&
@@ -1415,6 +1898,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     handleErrorRef.current = handleError;
   });
 
+  // Same for the crossfade abort path, which may need the latest
+  // handleTrackEnded after the outgoing element ends mid-fade.
+  useEffect(() => {
+    handleTrackEndedRef.current = handleTrackEnded;
+  });
+
   const dismissError = useCallback(() => setError(null), []);
 
 
@@ -1559,11 +2048,167 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [sleepTimer, sleepRemainingMs, setSleepTimer],
   );
 
+  /** Audio-settings value: subscribed to only by the audio panel. */
+  const audioSettingsValue = useMemo<AudioSettingsContextValue>(
+    () => ({
+      settings: audioSettings,
+      graphStatus,
+      setEqPreset,
+      setEqGain,
+      setEqEnabled,
+      setSpeed,
+      setPreservePitch,
+      setReverbEnabled,
+      setReverbAmount,
+      setCrossfadeSeconds,
+    }),
+    [
+      audioSettings,
+      graphStatus,
+      setEqPreset,
+      setEqGain,
+      setEqEnabled,
+      setSpeed,
+      setPreservePitch,
+      setReverbEnabled,
+      setReverbAmount,
+      setCrossfadeSeconds,
+    ],
+  );
+
+  /**
+   * The `<audio>` handlers, shared by both elements. Every handler
+   * ignores events from the element that is not currently active —
+   * during a crossfade both elements play, and the incoming one's
+   * timeupdate / pause / ended must not drive the playhead, the
+   * watchdog or the playing state. The one exception is `onError`: an
+   * incoming element that errors aborts the fade instead of running
+   * the fallback chain against the outgoing track.
+   */
+  const isActiveElement = (element: HTMLAudioElement): boolean =>
+    element === audioRef.current;
+
+  const onAudioPlay = (event: SyntheticEvent<HTMLAudioElement>) => {
+    if (!isActiveElement(event.currentTarget)) return;
+    setIsPlaying(true);
+  };
+
+  const onAudioPause = (event: SyntheticEvent<HTMLAudioElement>) => {
+    if (!isActiveElement(event.currentTarget)) return;
+    setIsPlaying(false);
+  };
+
+  const onAudioPlaying = (event: SyntheticEvent<HTMLAudioElement>) => {
+    if (!isActiveElement(event.currentTarget)) return;
+    clearStall();
+  };
+
+  const onAudioWaiting = (event: SyntheticEvent<HTMLAudioElement>) => {
+    if (!isActiveElement(event.currentTarget)) return;
+    flagStall();
+  };
+
+  const onAudioCanPlay = (event: SyntheticEvent<HTMLAudioElement>) => {
+    if (!isActiveElement(event.currentTarget)) return;
+    clearStall();
+  };
+
+  const onAudioProgress = (event: SyntheticEvent<HTMLAudioElement>) => {
+    if (!isActiveElement(event.currentTarget)) return;
+    syncBuffered();
+  };
+
+  const onAudioTimeUpdate = (event: SyntheticEvent<HTMLAudioElement>) => {
+    const element = event.currentTarget;
+    if (!isActiveElement(element)) return;
+    positionRef.current = element.currentTime;
+    setCurrentTime(element.currentTime);
+    syncBuffered();
+    // ── End-of-song watchdog ─────────────────────────────────────
+    // The m4a served by `/stream` can carry a corrupted / doubled
+    // container that claims more duration than the true song, so the
+    // element's own `ended` never fires at the metadata length — the
+    // song just "keeps running" into silence. `duration_seconds` is
+    // authoritative, so once the playhead reaches it, run the same
+    // end-of-song logic. Well short of the end the guard re-arms, so a
+    // rewind (repeat-one, manual seek) can end again.
+    const real = current?.durationSeconds || meta?.duration_seconds || 0;
+    if (real > 0 && !element.paused) {
+      if (element.currentTime >= real - 0.25) {
+        handleTrackEnded();
+      } else if (element.currentTime < real - 1) {
+        trackEndedRef.current = false;
+      }
+      // 75% through: warm the next track so the switch is instant.
+      if (element.currentTime >= real * 0.75) {
+        maybePreloadNext();
+      }
+      // ── Crossfade trigger ──────────────────────────────────────
+      // Inside the last `crossfadeSeconds` of the song, start the next
+      // track on the other element and overlap them (see
+      // `beginCrossfade`). `remaining > 0.25` keeps the fade out of the
+      // watchdog's own firing zone; `crossfadeArmedRef` fires it once
+      // per track, and the fade itself re-arms nothing — an aborted
+      // fade leaves the watchdog to advance the queue as usual.
+      const remaining = real - element.currentTime;
+      if (
+        audioSettings.crossfadeSeconds > 0 &&
+        remaining <= audioSettings.crossfadeSeconds &&
+        remaining > 0.25 &&
+        !crossfadeRef.current &&
+        crossfadeArmedRef.current !== current?.videoId
+      ) {
+        const { track, rest } = buildNext();
+        if (track) beginCrossfade(track, rest);
+      }
+    }
+  };
+
+  const onAudioLoadedMetadata = (event: SyntheticEvent<HTMLAudioElement>) => {
+    const element = event.currentTarget;
+    if (!isActiveElement(element)) return;
+    setElementDuration(element.duration || 0);
+    trackEndedRef.current = false; // fresh source → re-arm the watchdog
+    // Restore the saved playhead exactly once per restored session.
+    if (resumeRef.current !== null && Number.isFinite(element.duration)) {
+      const target = Math.min(
+        Math.max(0, resumeRef.current),
+        Math.max(0, element.duration - 0.5),
+      );
+      element.currentTime = target;
+      positionRef.current = target;
+      setCurrentTime(target);
+      resumeRef.current = null;
+    }
+    syncBuffered();
+  };
+
+  const onAudioDurationChange = (event: SyntheticEvent<HTMLAudioElement>) => {
+    if (!isActiveElement(event.currentTarget)) return;
+    setElementDuration(event.currentTarget.duration || 0);
+  };
+
+  const onAudioEnded = (event: SyntheticEvent<HTMLAudioElement>) => {
+    if (!isActiveElement(event.currentTarget)) return;
+    handleTrackEnded();
+  };
+
+  const onAudioError = (event: SyntheticEvent<HTMLAudioElement>) => {
+    const element = event.currentTarget;
+    if (isActiveElement(element)) {
+      void handleError();
+      return;
+    }
+    if (crossfadeRef.current?.to === element) abortCrossfade();
+  };
+
   return (
     <PlayerContext.Provider value={value}>
       <PlayheadContext.Provider value={playhead}>
         <SleepTimerContext.Provider value={sleepTimerValue}>
-          {children}
+          <AudioSettingsContext.Provider value={audioSettingsValue}>
+            {children}
+          </AudioSettingsContext.Provider>
         </SleepTimerContext.Provider>
       </PlayheadContext.Provider>
       {/* No volume control UI: the element plays at full level and the OS
@@ -1571,63 +2216,37 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           `audio.volume`, and it always restores the pre-fade value — so
           the player still keeps no volume state of its own. */}
       <audio
-        ref={audioRef}
+        ref={renderedElementRef}
         preload="auto"
-        onPlay={() => setIsPlaying(true)}
-        onPause={() => setIsPlaying(false)}
-        onPlaying={clearStall}
-        onWaiting={flagStall}
-        onCanPlay={clearStall}
-        onProgress={syncBuffered}
-        onTimeUpdate={(event) => {
-          const element = event.currentTarget;
-          positionRef.current = element.currentTime;
-          setCurrentTime(element.currentTime);
-          syncBuffered();
-          // ── End-of-song watchdog ─────────────────────────────────────
-          // The m4a served by `/stream` can carry a corrupted / doubled
-          // container that claims more duration than the true song, so the
-          // element's own `ended` never fires at the metadata length — the
-          // song just "keeps running" into silence. `duration_seconds` is
-          // authoritative, so once the playhead reaches it, run the same
-          // end-of-song logic. Well short of the end the guard re-arms, so a
-          // rewind (repeat-one, manual seek) can end again.
-          const real =
-            current?.durationSeconds || meta?.duration_seconds || 0;
-          if (real > 0 && !element.paused) {
-            if (element.currentTime >= real - 0.25) {
-              handleTrackEnded();
-            } else if (element.currentTime < real - 1) {
-              trackEndedRef.current = false;
-            }
-            // 75% through: warm the next track so the switch is instant.
-            if (element.currentTime >= real * 0.75) {
-              maybePreloadNext();
-            }
-          }
-        }}
-        onLoadedMetadata={(event) => {
-          const element = event.currentTarget;
-          setElementDuration(element.duration || 0);
-          trackEndedRef.current = false; // fresh source → re-arm the watchdog
-          // Restore the saved playhead exactly once per restored session.
-          if (resumeRef.current !== null && Number.isFinite(element.duration)) {
-            const target = Math.min(
-              Math.max(0, resumeRef.current),
-              Math.max(0, element.duration - 0.5),
-            );
-            element.currentTime = target;
-            positionRef.current = target;
-            setCurrentTime(target);
-            resumeRef.current = null;
-          }
-          syncBuffered();
-        }}
-        onDurationChange={(event) =>
-          setElementDuration(event.currentTarget.duration || 0)
-        }
-        onEnded={() => handleTrackEnded()}
-        onError={() => void handleError()}
+        onPlay={onAudioPlay}
+        onPause={onAudioPause}
+        onPlaying={onAudioPlaying}
+        onWaiting={onAudioWaiting}
+        onCanPlay={onAudioCanPlay}
+        onProgress={onAudioProgress}
+        onTimeUpdate={onAudioTimeUpdate}
+        onLoadedMetadata={onAudioLoadedMetadata}
+        onDurationChange={onAudioDurationChange}
+        onEnded={onAudioEnded}
+        onError={onAudioError}
+      />
+      {/* Second element: silent until a crossfade hands it the next
+          track. It carries the same handlers (each ignores the inactive
+          element), so after an adoption it simply becomes the player. */}
+      <audio
+        ref={spareAudioRef}
+        preload="auto"
+        onPlay={onAudioPlay}
+        onPause={onAudioPause}
+        onPlaying={onAudioPlaying}
+        onWaiting={onAudioWaiting}
+        onCanPlay={onAudioCanPlay}
+        onProgress={onAudioProgress}
+        onTimeUpdate={onAudioTimeUpdate}
+        onLoadedMetadata={onAudioLoadedMetadata}
+        onDurationChange={onAudioDurationChange}
+        onEnded={onAudioEnded}
+        onError={onAudioError}
       />
     </PlayerContext.Provider>
   );
@@ -1658,5 +2277,16 @@ export function usePlayhead(): PlayheadContextValue {
 export function useSleepTimer(): SleepTimerContextValue {
   const context = useContext(SleepTimerContext);
   if (!context) throw new Error('useSleepTimer must be used inside PlayerProvider');
+  return context;
+}
+
+/**
+ * Audio settings (see `AudioSettingsContextValue`). Subscribe here — not
+ * through `usePlayer` — when a component edits them, so an EQ slider
+ * drag repaints just the audio panel.
+ */
+export function useAudioSettings(): AudioSettingsContextValue {
+  const context = useContext(AudioSettingsContext);
+  if (!context) throw new Error('useAudioSettings must be used inside PlayerProvider');
   return context;
 }

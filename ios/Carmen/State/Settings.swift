@@ -29,6 +29,26 @@ enum LyricsProvider: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Playback source — where the music comes from (Settings → Playback,
+/// Rayyan's order 2026-12-06). Mirrors the web setting
+/// (`frontend/src/player/playbackSource.ts`): Auto tries YouTube Music
+/// first and falls back to the Render relay; YouTube Music is direct
+/// InnerTube with no relay (native app, no CORS to block it); Render
+/// Relay always uses the Carmen server. The player reads it per track.
+enum PlaybackSourceMode: String, CaseIterable, Identifiable, Sendable {
+    case auto, ytmusic, render
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .ytmusic: return "YouTube Music"
+        case .render: return "Render Relay"
+        }
+    }
+}
+
 /// Accent color choices — the same Material palette the web client ships in
 /// `frontend/src/theme.ts`, defaulting to Material Green (#4CAF50).
 enum AccentOption: String, CaseIterable, Identifiable, Sendable {
@@ -86,6 +106,7 @@ final class SettingsStore {
     private enum Key {
         static let apiBase = "settings.apiBase"
         static let lyricsProvider = "settings.lyricsProvider"
+        static let playbackSourceMode = "settings.playbackSourceMode"
         static let liveActivities = "settings.liveActivities"
         static let accent = "settings.accent"
         static let adaptiveAccent = "settings.adaptiveAccent"
@@ -96,6 +117,7 @@ final class SettingsStore {
 
     private var _apiBase: String
     private var _lyricsProviderRaw: String
+    private var _playbackSourceModeRaw: String
     private var _liveActivitiesEnabled: Bool
     private var _accentRaw: String
     private var _adaptiveAccentEnabled: Bool
@@ -115,6 +137,17 @@ final class SettingsStore {
         set {
             _lyricsProviderRaw = newValue.rawValue
             defaults.set(newValue.rawValue, forKey: Key.lyricsProvider)
+        }
+    }
+
+    /// Where the music comes from — Auto (default) tries YouTube Music
+    /// first and falls back to the Render relay. Read per track, so a
+    /// change applies from the next song.
+    var playbackSourceMode: PlaybackSourceMode {
+        get { PlaybackSourceMode(rawValue: _playbackSourceModeRaw) ?? .auto }
+        set {
+            _playbackSourceModeRaw = newValue.rawValue
+            defaults.set(newValue.rawValue, forKey: Key.playbackSourceMode)
         }
     }
 
@@ -158,6 +191,8 @@ final class SettingsStore {
     init() {
         _apiBase = defaults.string(forKey: Key.apiBase) ?? ""
         _lyricsProviderRaw = defaults.string(forKey: Key.lyricsProvider) ?? LyricsProvider.auto.rawValue
+        _playbackSourceModeRaw =
+            defaults.string(forKey: Key.playbackSourceMode) ?? PlaybackSourceMode.auto.rawValue
         _liveActivitiesEnabled = defaults.object(forKey: Key.liveActivities) as? Bool ?? true
         _accentRaw = defaults.string(forKey: Key.accent) ?? AccentOption.green.rawValue
         _adaptiveAccentEnabled = defaults.object(forKey: Key.adaptiveAccent) as? Bool ?? true

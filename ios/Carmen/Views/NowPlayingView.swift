@@ -24,7 +24,7 @@
 import SwiftUI
 
 enum PlayerPanel: String, CaseIterable, Identifiable {
-    case lyrics, related
+    case lyrics, related, audio
 
     var id: String { rawValue }
 
@@ -32,6 +32,7 @@ enum PlayerPanel: String, CaseIterable, Identifiable {
         switch self {
         case .lyrics: return "Lyrics"
         case .related: return "Related"
+        case .audio: return "Audio"
         }
     }
 
@@ -39,6 +40,7 @@ enum PlayerPanel: String, CaseIterable, Identifiable {
         switch self {
         case .lyrics: return "text.quote"
         case .related: return "sparkles"
+        case .audio: return "slider.horizontal.3"
         }
     }
 }
@@ -214,6 +216,15 @@ struct NowPlayingView: View {
                             .lineLimit(1)
                             .foregroundStyle(.secondary.opacity(0.8))
                     }
+                }
+                // Where the song is actually playing from — the same
+                // source the player committed to (YouTube Music /
+                // Render Relay / Downloaded …). Hidden while the next
+                // track is still resolving its source.
+                if let source = player.playbackSource {
+                    Text(source.label)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
             Spacer(minLength: 8)
@@ -482,6 +493,7 @@ struct NowPlayingView: View {
         switch panel {
         case .lyrics: LyricsView()
         case .related: RelatedPanel()
+        case .audio: AudioPanelView()
         }
     }
 }

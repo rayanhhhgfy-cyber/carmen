@@ -10,34 +10,39 @@
  * element is playing.
  *
  * Labels are friendly names, never raw URLs or hostnames: the demo
- * server is the "Relay Server", any other stream host is the user's own
- * configured server ("Carmen Server" — the Render `carmen-api` or a
- * Settings override), a local file is "Downloaded", and a URL resolved
- * directly from YouTube Music's InnerTube (`services/innertube.ts`) is
- * "Direct" — no Carmen server served it at all.
+ * server is the "Relay Server", the Render server is "Render Relay"
+ * (the name the Settings playback-source picker uses), a custom
+ * Settings-override host keeps the generic "Carmen Server", a local
+ * file is "Downloaded", and a URL resolved directly from YouTube
+ * Music's InnerTube (`services/innertube.ts`) is "YouTube Music" — no
+ * Carmen server served it at all.
  */
 
 import type { AudioSource } from '../offline/source';
 
 /** Every source the indicator can name; `null` (in the context) = idle. */
-export type PlaybackSourceId = 'downloaded' | 'carmen' | 'relay' | 'direct';
+export type PlaybackSourceId = 'downloaded' | 'carmen' | 'relay' | 'direct' | 'custom';
 
 /** The exact words the badge shows for each source. */
 export const PLAYBACK_SOURCE_LABELS: Record<PlaybackSourceId, string> = {
   downloaded: 'Downloaded',
-  carmen: 'Carmen Server',
+  carmen: 'Render Relay',
   relay: 'Relay Server',
-  direct: 'Direct',
+  direct: 'YouTube Music',
+  custom: 'Carmen Server',
 };
 
 /** Host of the demo/relay server (see `api.ts`: `streamFallbackUrl`). */
 export const DEMO_RELAY_HOST = 'api-carmen-v1.syr.qzz.io';
 
+/** Host of Rayyan's Render server (see `api.ts`: `streamUrl`). */
+export const RENDER_HOST = 'carmen-api.onrender.com';
+
 /**
  * Which server a `/stream` URL belongs to: the demo host is the relay,
- * anything else is the user's own Carmen server (Render `carmen-api`, or
- * whatever base the Settings override / `VITE_STREAM_BASE` points at).
- * An unparseable URL is treated as the user's own server, never the relay.
+ * the Render host is the user's own Carmen server, and any other host
+ * is a custom Settings override ("Carmen Server"). An unparseable URL
+ * is treated as the user's own server, never the relay.
  */
 export function playbackSourceForStreamUrl(url: string): PlaybackSourceId {
   let host = '';
@@ -47,7 +52,8 @@ export function playbackSourceForStreamUrl(url: string): PlaybackSourceId {
     return 'carmen';
   }
   if (host === DEMO_RELAY_HOST) return 'relay';
-  return 'carmen';
+  if (host === RENDER_HOST) return 'carmen';
+  return 'custom';
 }
 
 /**

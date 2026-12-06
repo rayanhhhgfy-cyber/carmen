@@ -31,6 +31,11 @@ import { appCacheSize, clearAppCache } from '../utils/streamCache';
 import { LYRICS_PROVIDERS } from '../types/models';
 import type { ArtworkPlacement, CoverSize, FontId, LyricsSize, Playlist, ThemeMode } from '../types/models';
 import {
+  PLAYBACK_SOURCE_MODE_LABELS,
+  PLAYBACK_SOURCE_MODES,
+  type PlaybackSourceMode,
+} from '../player/playbackSource';
+import {
   CheckIcon,
   DarkModeIcon,
   DevicePhoneMobileIcon,
@@ -122,6 +127,7 @@ export default function SettingsPage() {
     lyricsProvider,
     lyricsSize,
     apiBase,
+    playbackSourceMode,
     lowBatteryMode: lowBatteryManual,
     animatedArtwork,
     animatedArtworkPlacement,
@@ -1052,6 +1058,55 @@ export default function SettingsPage() {
                 </div>
               </>
             )}
+          </div>
+        </Section>
+
+        <Section title="Playback">
+          <div className="flex flex-col gap-4">
+            <div className="flex flex-col gap-1">
+              {PLAYBACK_SOURCE_MODES.map((mode: PlaybackSourceMode) => {
+                const selected = playbackSourceMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => updateSettings({ playbackSourceMode: mode })}
+                    aria-pressed={selected}
+                    className={cn(
+                      'flex w-full cursor-pointer items-center justify-between gap-3 max-sm:min-h-11',
+                      'rounded-[28px] border-0 px-[10px] py-[6px] text-left text-body hover:bg-hover',
+                      selected && 'bg-[rgba(0,0,0,0.08)] dark:bg-[rgba(255,255,255,0.12)]',
+                    )}
+                  >
+                    <div className="min-w-0">
+                      <p className="m-0 text-sm leading-[1.43] font-semibold">
+                        {PLAYBACK_SOURCE_MODE_LABELS[mode]}
+                      </p>
+                      {mode === 'auto' && (
+                        <span className="block text-xs leading-[1.4] text-muted">
+                          YouTube Music first, Render Relay when direct playback is blocked
+                        </span>
+                      )}
+                      {mode === 'ytmusic' && (
+                        <span className="block text-xs leading-[1.4] text-muted">
+                          Direct from YouTube Music, no relay — browsers block direct
+                          playback, so on this website it falls back to Render Relay
+                        </span>
+                      )}
+                      {mode === 'render' && (
+                        <span className="block text-xs leading-[1.4] text-muted">
+                          Always through your Carmen server (Render)
+                        </span>
+                      )}
+                    </div>
+                    {selected && <CheckIcon color={whiteOnLight ? 'action' : 'primary'} sx={{ fontSize: 18 }} />}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="block text-xs leading-[1.4] text-muted">
+              Applies from the next song. Downloaded songs always play from the device.
+            </span>
           </div>
         </Section>
 

@@ -34,10 +34,10 @@ describe('playbackSourceForStreamUrl', () => {
     expect(playbackSourceForStreamUrl(RELAY_STREAM.url)).toBe('relay');
   });
 
-  it('treats a custom Settings override host as the user\'s own Carmen server', () => {
+  it('names a custom Settings override host "custom" (its own label)', () => {
     expect(
       playbackSourceForStreamUrl('https://my-server.example/stream?vidId=abc'),
-    ).toBe('carmen');
+    ).toBe('custom');
   });
 
   it('treats an unparseable URL as the user\'s own server, never the relay', () => {
@@ -96,15 +96,16 @@ describe('playbackSourceForAudioSource', () => {
 
 describe('PLAYBACK_SOURCE_LABELS', () => {
   it('gives every source a short, non-empty label', () => {
-    const ids: PlaybackSourceId[] = ['downloaded', 'carmen', 'relay', 'direct'];
+    const ids: PlaybackSourceId[] = ['downloaded', 'carmen', 'relay', 'direct', 'custom'];
     for (const id of ids) {
       expect(PLAYBACK_SOURCE_LABELS[id]).toBeTruthy();
     }
     expect(PLAYBACK_SOURCE_LABELS).toEqual({
       downloaded: 'Downloaded',
-      carmen: 'Carmen Server',
+      carmen: 'Render Relay',
       relay: 'Relay Server',
-      direct: 'Direct',
+      direct: 'YouTube Music',
+      custom: 'Carmen Server',
     });
   });
 });

@@ -36,6 +36,37 @@ private func repeatModeSymbol(_ mode: RepeatMode) -> String {
     }
 }
 
+/// Which source the current song is actually playing from — the label
+/// the Now Playing screen shows. Mirrors the web badge
+/// (`frontend/src/player/sourceLabel.ts`): a local file is Downloaded,
+/// a direct InnerTube URL is YouTube Music, a `/stream` URL is the
+/// Render relay when it runs on Rayyan's Render host, the demo relay
+/// when it runs on the demo host, and a custom server otherwise.
+enum PlaybackSource: String, Sendable {
+    case downloaded, direct, render, relay, custom
+
+    var label: String {
+        switch self {
+        case .downloaded: return "Downloaded"
+        case .direct: return "YouTube Music"
+        case .render: return "Render Relay"
+        case .relay: return "Relay Server"
+        case .custom: return "Carmen Server"
+        }
+    }
+
+    /// The source id for a `/stream` URL served from `baseURL` — the
+    /// effective API base (Settings override included), which is what
+    /// `API.streamURL` builds from.
+    static func streamSource(forBaseURL baseURL: URL) -> PlaybackSource {
+        switch baseURL.host?.lowercased() {
+        case "carmen-api.onrender.com": return .render
+        case "api-carmen-v1.syr.qzz.io": return .relay
+        default: return .custom
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class Player {
@@ -50,6 +81,13 @@ final class Player {
     private(set) var currentTime: Double = 0
     private(set) var duration: Double = 0
     private(set) var errorMessage: String?
+
+    /// Which source the current song is actually playing from (nil =
+    /// idle, or a track still resolving its source). The Now Playing
+    /// screen reads this for its source label; it is set wherever the
+    /// player commits to a source, so it can never name a source the
+    /// engine already left.
+    private(set) var playbackSource: PlaybackSource?
 
     var shuffle: Bool {
         get { _shuffle }
@@ -111,7 +149,33 @@ final class Player {
 
     // MARK: Engine
 
-    private let engine = AVPlayer()
+    /// The active player. A `var`, not a `let`: a crossfade adoption
+    /// swaps it with `crossfadePlayer` (see `completeCrossfade`), so
+    /// every `engine.` use below always means the player that is
+    /// actually sounding — the swap is the adoption.
+    private var engine = AVPlayer()
+    /// Second player, silent until a crossfade hands it the next track.
+    private var crossfadePlayer = AVPlayer()
+    /// In-flight crossfade, if any (see `startCrossfade`).
+    private var crossfade: CrossfadeState?
+    /// What the crossfade is doing, kept in one place so the abort path
+    /// and the adoption path cannot disagree about the state.
+    private struct CrossfadeState {
+        /// Index of the track fading in.
+        var targetIndex: Int
+        /// The track fading in (captured at fade start).
+        var track: Track
+        /// Timer driving the volume ramp.
+        var timer: Timer?
+        /// When the ramp started (for progress).
+        var startedAt: Date
+        /// The ramp already handed the swap over — the timer must not
+        /// fire the adoption twice.
+        var adopted: Bool
+        /// Where the incoming track is playing from — carried through to
+        /// the adoption, which sets `playbackSource` from it.
+        var source: PlaybackSource? = nil
+    }
     private let streamLoader = StreamResourceLoader()
     private let streamLoaderQueue = DispatchQueue(label: "carmen.player.stream-loader")
     private let metaCache = TrackMetaCache()
@@ -185,9 +249,41 @@ final class Player {
         configureAudioSession()
         observePlayback()
         observeAppLifecycle()
+        observeAudioSettings()
         startActivityPump()
         configureRemoteCommands()
         restorePersistedQueue()
+    }
+
+    /// Speed / pitch-preservation changes apply live, mid-song:
+    /// `withObservationTracking` fires once per change, so the handler
+    /// re-arms itself (the standard one-shot pattern).
+    private func observeAudioSettings() {
+        withObservationTracking {
+            _ = AudioSettingsStore.shared.speed
+            _ = AudioSettingsStore.shared.preservePitch
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.applyPlaybackSpeed()
+                self?.observeAudioSettings()
+            }
+        }
+    }
+
+    /// Push the speed + pitch-preservation onto the sounding player(s).
+    /// `defaultRate` is what `play()` resumes at after a pause, so it is
+    /// set even while paused; `rate` is only touched while playing, or
+    /// setting it would start playback by itself.
+    private func applyPlaybackSpeed() {
+        let speed = Float(AudioSettingsStore.shared.speed)
+        let algorithm: AVAudioTimePitchAlgorithm =
+            AudioSettingsStore.shared.preservePitch ? .spectral : .varispeed
+        engine.defaultRate = speed
+        crossfadePlayer.defaultRate = speed
+        engine.currentItem?.audioTimePitchAlgorithm = algorithm
+        crossfadePlayer.currentItem?.audioTimePitchAlgorithm = algorithm
+        if isPlaying { engine.rate = speed }
+        if crossfade != nil { crossfadePlayer.rate = speed }
     }
 
     /// One flush of everything the OS surfaces read, right as the app leaves
@@ -350,6 +446,9 @@ final class Player {
 
     func togglePlayPause() {
         guard hasQueue else { return }
+        // Pausing mid-crossfade parks the incoming track too — a pause
+        // must silence the music, not just the player the button knows.
+        abortCrossfade()
         if isPlaying {
             engine.pause()
             isPlaying = false
@@ -369,6 +468,7 @@ final class Player {
     /// Re-attempt the current track after a stream failure.
     func retry() {
         guard current != nil else { return }
+        abortCrossfade()
         errorMessage = nil
         startCurrent(resumeAt: currentTime)
     }
@@ -391,6 +491,7 @@ final class Player {
     func next() { advance(manual: true) }
 
     func previous() {
+        abortCrossfade()
         if currentTime > 3 {
             seek(to: 0)
         } else if currentIndex > 0 {
@@ -411,6 +512,7 @@ final class Player {
     }
 
     func stop() {
+        abortCrossfade()
         lyricTask?.cancel()
         relatedTask?.cancel()
         motionTask?.cancel()
@@ -420,6 +522,7 @@ final class Player {
         isPlaying = false
         isBuffering = false
         streamBroken = false
+        playbackSource = nil
         currentTime = 0
         duration = 0
         queue = []
@@ -491,10 +594,17 @@ final class Player {
         try? session.setActive(true)
     }
 
-    private func startCurrent(resumeAt seconds: Double) {
-        guard let track = current else { return }
+    /// Everything about starting a track except the source itself:
+    /// state reset, persistence, media-session sync, lyrics / related /
+    /// motion. Shared by `startCurrent` and the crossfade adoption,
+    /// which must not re-run the source chain (its item already plays).
+    private func prepareTrack(_ track: Track, resumeAt seconds: Double) {
         errorMessage = nil
         streamBroken = false
+        // Fresh track — its source is unknown until the item starts (or
+        // the crossfade adoption sets it below), so the label clears
+        // instead of naming the previous song's source while buffering.
+        playbackSource = nil
         if !pendingAutoRetry { streamAutoRetries = 0 }
         pendingAutoRetry = false
         isBuffering = true
@@ -520,11 +630,52 @@ final class Player {
             guard let self, self.current?.videoId == track.videoId else { return }
             self.pushLiveActivity(force: true)
         }
+    }
+
+    /// The remote leg of the source chain, shared by the normal start and
+    /// the crossfade: direct InnerTube URL first, server stream second —
+    /// gated by the Settings playback-source mode (Auto = that order,
+    /// YouTube Music = direct only, Render Relay = server stream only).
+    /// Returns the URL *and* which source it is, so the caller can set
+    /// the Now Playing label from the same answer.
+    private func resolveRemoteURL(videoId: String) async -> (url: URL, source: PlaybackSource)? {
+        let mode = SettingsStore.shared.playbackSourceMode
+        if mode != .render {
+            if let direct = await InnerTubeClient.shared.resolveDirectURL(videoId: videoId),
+                let cached = API.cachedURL(forRemote: direct)
+            {
+                return (cached, .direct)
+            }
+            if mode == .ytmusic {
+                // YouTube Music mode is direct-only: no relay fallback.
+                // (Native app, no CORS — unlike the web, where the same
+                // mode falls back to the Render relay; see the web's
+                // `playbackSource.ts`.)
+                DebugLog.log(
+                    "player",
+                    "direct resolve failed for \(videoId), YouTube Music mode — no relay fallback"
+                )
+                return nil
+            }
+            // Direct resolution failed — fall back to the existing server
+            // stream path unchanged.
+            DebugLog.log(
+                "player", "direct resolve failed for \(videoId), using server stream"
+            )
+        }
+        guard let stream = api.cachedStreamURL(videoId: videoId) else { return nil }
+        return (stream, .streamSource(forBaseURL: SettingsStore.shared.apiBaseURL))
+    }
+
+    private func startCurrent(resumeAt seconds: Double) {
+        guard let track = current else { return }
+        prepareTrack(track, resumeAt: seconds)
 
         // Source chain: downloaded file → direct InnerTube URL (resolved on
         // the device, Spotless-style) → server `carmen-cache://` (disk
         // cache) → failure. A saved song never touches the network again.
         if let local = DownloadsStore.shared.audioURL(videoId: track.videoId) {
+            playbackSource = .downloaded
             startItem(AVPlayerItem(url: local), for: track)
             return
         }
@@ -537,24 +688,14 @@ final class Player {
         directResolveTask?.cancel()
         directResolveTask = Task { [weak self] in
             guard let self else { return }
-            let remote: URL?
-            if let direct = await InnerTubeClient.shared.resolveDirectURL(videoId: track.videoId) {
-                remote = API.cachedURL(forRemote: direct)
-            } else {
-                // Direct resolution failed — fall back to the existing server
-                // stream path unchanged.
-                DebugLog.log(
-                    "player", "direct resolve failed for \(track.videoId), using server stream"
-                )
-                remote = self.api.cachedStreamURL(videoId: track.videoId)
-            }
-            if Task.isCancelled { return }
-            guard self.current?.videoId == track.videoId else { return }
-            guard let url = remote else {
+            guard let resolved = await self.resolveRemoteURL(videoId: track.videoId) else {
                 self.handleStreamFailure(for: track, detail: "missing stream url")
                 return
             }
-            let asset = AVURLAsset(url: url)
+            if Task.isCancelled { return }
+            guard self.current?.videoId == track.videoId else { return }
+            self.playbackSource = resolved.source
+            let asset = AVURLAsset(url: resolved.url)
             // The delegate must be attached before the asset is ever used.
             asset.resourceLoader.setDelegate(self.streamLoader, queue: self.streamLoaderQueue)
             self.startItem(AVPlayerItem(asset: asset), for: track)
@@ -585,6 +726,12 @@ final class Player {
             }
         }
 
+        // Speed + pitch preservation ride on the item, before it plays:
+        // `defaultRate` is what `play()` below resumes at, so the song
+        // never starts at 1× and jumps when the speed lands.
+        item.audioTimePitchAlgorithm =
+            AudioSettingsStore.shared.preservePitch ? .spectral : .varispeed
+        engine.defaultRate = Float(AudioSettingsStore.shared.speed)
         engine.replaceCurrentItem(with: item)
         if currentTime > 0 {
             engine.seek(
@@ -656,6 +803,10 @@ final class Player {
 
     private func advance(manual: Bool) {
         guard !queue.isEmpty else { return }
+        // A manual skip supersedes any fade in flight — and if the abort
+        // itself already advanced (the outgoing track had ended), the
+        // skip is done: advancing again would eat a track.
+        if manual, abortCrossfade() { return }
 
         if repeatMode == .one, !manual {
             startCurrent(resumeAt: 0)
@@ -694,9 +845,221 @@ final class Player {
         }
     }
 
+    // MARK: - Crossfade (Phase 2)
+
+    /// The next queue index, without moving: the same order `advance`
+    /// uses, minus the related fallback (a related track cannot be
+    /// peeked — `continueWithRelated` starts it). Nil when the queue
+    /// itself has nothing next; those endings fade nothing and advance
+    /// as today.
+    private func peekNextIndex() -> Int? {
+        guard !queue.isEmpty else { return nil }
+        if repeatMode == .one { return nil }
+        if shuffle, queue.count > 1 {
+            var next = currentIndex
+            while next == currentIndex { next = Int.random(in: 0..<queue.count) }
+            return next
+        }
+        if currentIndex + 1 < queue.count { return currentIndex + 1 }
+        if repeatMode == .all { return 0 }
+        return nil
+    }
+
+    /// Inside the last `crossfadeSeconds` of the song, start the next
+    /// track on the second player and overlap them. Same guards as the
+    /// web client: automatic endings only, repeat-one never fades, and
+    /// only when the queue itself has a next track.
+    private func maybeStartCrossfade() {
+        let seconds = AudioSettingsStore.shared.crossfadeSeconds
+        guard seconds > 0, crossfade == nil, isPlaying, repeatMode != .one else { return }
+        guard duration > 0, currentTime > 0 else { return }
+        let remaining = duration - currentTime
+        guard remaining <= seconds, remaining > 0.25 else { return }
+        guard let next = peekNextIndex() else { return }
+        startCrossfade(to: next)
+    }
+
+    /// Start the overlap into `queue[index]`: the track loads on the
+    /// second player at volume 0, the ramp brings it up while the
+    /// outgoing track falls, and `completeCrossfade` swaps the players.
+    private func startCrossfade(to index: Int) {
+        guard AudioSettingsStore.shared.crossfadeSeconds > 0,
+            crossfade == nil, isPlaying, repeatMode != .one
+        else { return }
+        guard queue.indices.contains(index) else { return }
+        let track = queue[index]
+        crossfade = CrossfadeState(
+            targetIndex: index, track: track, timer: nil, startedAt: Date(), adopted: false
+        )
+        if let local = DownloadsStore.shared.audioURL(videoId: track.videoId) {
+            if var fade = crossfade, fade.targetIndex == index {
+                fade.source = .downloaded
+                crossfade = fade
+            }
+            beginCrossfadeRamp(item: AVPlayerItem(url: local), index: index)
+            return
+        }
+        // Remote: resolve while the outgoing track keeps playing — the
+        // fade starts once the item is ready, never before.
+        Task { [weak self] in
+            guard let self else { return }
+            guard let resolved = await self.resolveRemoteURL(videoId: track.videoId) else {
+                await MainActor.run { self.abortCrossfade() }
+                return
+            }
+            guard self.crossfade?.targetIndex == index else { return }
+            if var fade = self.crossfade, fade.targetIndex == index {
+                fade.source = resolved.source
+                self.crossfade = fade
+            }
+            let asset = AVURLAsset(url: resolved.url)
+            asset.resourceLoader.setDelegate(self.streamLoader, queue: self.streamLoaderQueue)
+            await MainActor.run {
+                self.beginCrossfadeRamp(item: AVPlayerItem(asset: asset), index: index)
+            }
+        }
+    }
+
+    /// The crossfade item is built: wire its end + failure observers,
+    /// start it silent at the right speed, and start the volume ramp.
+    private func beginCrossfadeRamp(item: AVPlayerItem, index: Int) {
+        guard let fade = crossfade, fade.targetIndex == index, !fade.adopted else { return }
+        item.audioTimePitchAlgorithm =
+            AudioSettingsStore.shared.preservePitch ? .spectral : .varispeed
+        crossfadePlayer.defaultRate = Float(AudioSettingsStore.shared.speed)
+        // The end observer follows the item that will be current after
+        // the swap; the outgoing item's observer is replaced, and the
+        // ramp tick below is what completes an early outgoing ending.
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.advance(manual: false)
+            }
+        }
+        // A crossfade item that fails must not take the queue down with
+        // it: park the fade and let the outgoing track end normally.
+        statusObservation?.invalidate()
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            guard observed.status == .failed else { return }
+            Task { @MainActor in
+                self?.abortCrossfade()
+            }
+        }
+        crossfadePlayer.replaceCurrentItem(with: item)
+        crossfadePlayer.volume = 0
+        crossfadePlayer.play()
+        crossfade?.startedAt = Date()
+        crossfade?.timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.crossfadeTick()
+            }
+        }
+    }
+
+    /// One ramp step (0.1 s): equal-power volumes, like the web client.
+    /// Completes early when the outgoing track ends mid-fade.
+    private func crossfadeTick() {
+        guard var fade = crossfade, !fade.adopted else { return }
+        let seconds = AudioSettingsStore.shared.crossfadeSeconds
+        let elapsed = Date().timeIntervalSince(fade.startedAt)
+        let progress = seconds > 0 ? elapsed / seconds : 1
+        let outgoingDone: Bool = {
+            guard let item = engine.currentItem else { return true }
+            let time = item.currentTime().seconds
+            return duration > 0 && time.isFinite && time >= duration - 0.05
+        }()
+        if outgoingDone || progress >= 1 {
+            fade.adopted = true
+            crossfade = fade
+            completeCrossfade()
+            return
+        }
+        let angle = min(max(progress, 0), 1) * Double.pi / 2
+        engine.volume = Float(cos(angle))
+        crossfadePlayer.volume = Float(sin(angle))
+    }
+
+    /// The swap: the second player becomes the engine, the queue
+    /// advances exactly as `advance` would, and the old player is parked
+    /// for the next fade. The time observer moves to the new engine —
+    /// it was attached to the old player object.
+    private func completeCrossfade() {
+        guard let fade = crossfade else { return }
+        fade.timer?.invalidate()
+        crossfade = nil
+        let finished = engine
+        engine = crossfadePlayer
+        crossfadePlayer = finished
+        crossfadePlayer.pause()
+        crossfadePlayer.volume = 1
+        crossfadePlayer.replaceCurrentItem(with: nil)
+        engine.volume = 1
+        currentIndex = fade.targetIndex
+        // The adopted item already plays: only the state around it is
+        // rebuilt (see `prepareTrack`), never a fresh start. The
+        // playhead is the item's real position, not 0 — the fade already
+        // played seconds of it.
+        prepareTrack(fade.track, resumeAt: 0)
+        // `prepareTrack` cleared the source (fresh track); the adopted
+        // item's source was carried through the fade state — restore it
+        // so the label names what is actually playing.
+        playbackSource = fade.source
+        let adoptedTime = engine.currentTime().seconds
+        if adoptedTime.isFinite, adoptedTime > 0 {
+            currentTime = adoptedTime
+        }
+        // `prepareTrack` raised the buffering flag; the time observer
+        // clears it once the adopted item reports readyToPlay, so a
+        // still-buffering adoption keeps its spinner instead of
+        // claiming to play.
+        isPlaying = true
+        LibraryStore.shared.recordPlay(fade.track)
+        applyPlaybackSpeed()
+        moveTimeObserver(from: finished, to: engine)
+        syncNowPlaying()
+        pushLiveActivity(force: true)
+    }
+
+    /// Stop a fade in flight: park the second player, restore full
+    /// volume, and let the outgoing track end normally. Called from
+    /// every manual move (skip / previous / retry / stop) and from the
+    /// fade's own failure paths. If the outgoing track already ended
+    /// while the fade was starting, the normal advance runs instead of
+    /// stranding the queue — and the return value says so, so a manual
+    /// skip that triggered the abort does not advance twice.
+    @discardableResult
+    private func abortCrossfade() -> Bool {
+        guard let fade = crossfade else { return false }
+        fade.timer?.invalidate()
+        crossfade = nil
+        crossfadePlayer.pause()
+        crossfadePlayer.replaceCurrentItem(with: nil)
+        crossfadePlayer.volume = 1
+        engine.volume = 1
+        // The outgoing item's end observer was replaced by the fade's
+        // own at fade start — if the track already ended, advance now.
+        if duration > 0, currentTime >= duration - 0.1 {
+            advance(manual: false)
+            return true
+        }
+        return false
+    }
+
+    /// The 0.5 s tick, kept as a stored block so a crossfade adoption
+    /// can move it between players: a periodic observer belongs to the
+    /// player object it was added to, and a paused player never ticks.
+    /// The block reads `self.engine`, so it always follows the swap.
+    private var timeObserverBlock: ((CMTime) -> Void)?
+
     private func observePlayback() {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
-        timeObserver = engine.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+        timeObserverBlock = { [weak self] time in
             MainActor.assumeIsolated {
                 guard let self, self.hasQueue else { return }
                 if time.seconds.isFinite {
@@ -716,8 +1079,27 @@ final class Player {
                 if Date().timeIntervalSince(self.lastResumeSave) > 5 {
                     self.persistResume()
                 }
+                self.maybeStartCrossfade()
             }
         }
+        if let timeObserverBlock {
+            timeObserver = engine.addPeriodicTimeObserver(
+                forInterval: interval, queue: .main, using: timeObserverBlock
+            )
+        }
+    }
+
+    /// Re-attach the 0.5 s tick to the player that is now sounding
+    /// (crossfade adoption). The old player is paused, so its observer
+    /// would never fire again if left there.
+    private func moveTimeObserver(from oldPlayer: AVPlayer, to player: AVPlayer) {
+        guard let timeObserver, let timeObserverBlock else { return }
+        oldPlayer.removeTimeObserver(timeObserver)
+        self.timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+            queue: .main,
+            using: timeObserverBlock
+        )
     }
 
     /// A 1 s tick for the lyric Live Activity, independent of AVPlayer's

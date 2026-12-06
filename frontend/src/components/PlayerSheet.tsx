@@ -1,4 +1,5 @@
 import Artwork from "./Artwork";
+import AudioPanel from "./AudioPanel";
 import DownloadButton from "./DownloadButton";
 import SourceBadge from "./SourceBadge";
 import LyricsView from "./LyricsView";
@@ -49,6 +50,7 @@ import {
   QueueMusicIcon,
   RelatedIcon,
   RefreshIcon,
+  TuneIcon,
 } from './icons';
 
 import { useMotionArtwork } from '../artwork/motion';
@@ -56,10 +58,11 @@ import { useVideoPowerGuard } from '../artwork/useVideoPowerGuard';
 import { isTauri } from '../platform/env';
 import { useAnimatedArtwork } from '../settings/store';
 
-/** Tab order inside the player: 0 lyrics · 1 queue · 2 related. */
+/** Tab order inside the player: 0 lyrics · 1 queue · 2 related · 3 audio. */
 const LYRICS_TAB = 0;
 const QUEUE_TAB = 1;
 const RELATED_TAB = 2;
+const AUDIO_TAB = 3;
 
 /** Pixels of downward swipe on the handle that dismiss the sheet. */
 const DISMISS_DISTANCE = 72;
@@ -682,6 +685,7 @@ export default function PlayerSheet() {
         { label: 'Lyrics', Icon: LyricsIcon, tab: LYRICS_TAB },
         { label: 'Queue', Icon: QueueMusicIcon, tab: QUEUE_TAB },
         { label: 'Related', Icon: RelatedIcon, tab: RELATED_TAB },
+        { label: 'Audio', Icon: TuneIcon, tab: AUDIO_TAB },
       ].map(({ label, Icon, tab: value }) => (
         <button
           key={label}
@@ -741,6 +745,13 @@ export default function PlayerSheet() {
           iconPosition="start"
           className={TAB_CLASS}
         />
+        <Tab
+          value={AUDIO_TAB}
+          label="Audio"
+          icon={<TuneIcon />}
+          iconPosition="start"
+          className={TAB_CLASS}
+        />
       </Tabs>
       <div className="relative mt-2 min-h-[220px] flex-1 overflow-hidden rounded-[28px]">
         {/* The animated cover, fitted edge-to-edge behind the lyrics under a
@@ -794,6 +805,12 @@ export default function PlayerSheet() {
         </div>
         <div className={cn('h-full', tab === RELATED_TAB ? 'block' : 'hidden')}>
           <RelatedTab />
+        </div>
+        {/* Audio mounts only while its tab is open: its sliders write the
+            settings store, and the panel reads nothing that needs to stay
+            mounted while hidden. */}
+        <div className={cn('h-full', tab === AUDIO_TAB ? 'block' : 'hidden')}>
+          <AudioPanel />
         </div>
       </div>
     </div>
@@ -1042,3 +1059,4 @@ export default function PlayerSheet() {
     </Dialog>
   );
 }
+

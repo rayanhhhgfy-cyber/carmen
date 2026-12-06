@@ -199,6 +199,16 @@ export const QueueMusicIcon = (props: SvgIconProps) => (
   </Solid>
 );
 
+/** Audio controls tab of the player (Heroicons adjustments-horizontal). */
+export const TuneIcon = (props: SvgIconProps) => (
+  <Stroke {...props}>
+    <path
+      {...strokeProps}
+      d="M10.5 6h9.75M10.5 6a1.5 1.5 0 1 1-3 0m3 0a1.5 1.5 0 1 0-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-3.75 0H7.5m9-6h3.75m-3.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-9.75 0h9.75"
+    />
+  </Stroke>
+);
+
 /** Append to a playlist / "add to playlist" entries. */
 export const PlaylistAddIcon = (props: SvgIconProps) => (
   <Solid {...props}>
@@ -513,3 +523,4 @@ export const TelegramIcon = (props: SvgIconProps) => (
     <path d="M9.78 18.65l.28-4.23 7.68-6.92c.34-.31-.07-.46-.52-.19L7.74 13.3 3.64 12c-.88-.25-.89-.86.2-1.3l15.97-6.16c.73-.33 1.43.18 1.15 1.3l-2.72 12.81c-.19.91-.74 1.13-1.5.71L12.6 16.3l-1.99 1.93c-.23.23-.42.42-.83.42z" />
   </Solid>
 );
+

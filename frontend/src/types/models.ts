@@ -153,6 +153,9 @@ export type CoverSize = 'default' | 'large' | 'veryLarge';
  */
 export type ArtworkPlacement = 'default' | 'lyrics' | 'player' | 'thumbnail';
 
+/** The three playback-source choices (Settings → Playback). */
+export type PlaybackSourceMode = 'auto' | 'ytmusic' | 'render';
+
 /** Everything the Settings screen can change. Persisted in SQLite. */
 export interface AppSettings {
   themeMode: ThemeMode;
@@ -171,6 +174,14 @@ export interface AppSettings {
   karaokeWords: boolean;
   /** Optional override of the FastAPI backend URL (empty = bundled default). */
   apiBase: string;
+  /**
+   * Playback source (Settings → Playback): Auto tries YouTube Music
+   * first and falls back to the Render relay; YouTube Music is direct
+   * InnerTube with no relay; Render Relay always uses the Carmen
+   * server. The player reads it per track — a change applies from the
+   * next song. See `player/playbackSource.ts` for the routing.
+   */
+  playbackSourceMode: PlaybackSourceMode;
   /**
    * Low battery mode — no artwork-derived theme, white accent, no blur /
    * ambient effects: trade visual richness for a lighter, power-saving
