@@ -234,6 +234,13 @@ export const ChartIcon = (props: SvgIconProps) => (
   </Solid>
 );
 
+/** Podcast mic — used for the Podcasts tab. */
+export const PodcastIcon = (props: SvgIconProps) => (
+  <Solid {...props}>
+    <path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Zm-5 7a5 5 0 0 0 10 0h-1.5a3.5 3.5 0 0 1-7 0H7Zm-1 1.5h2v1.5a5 5 0 0 0 3.8 4.84V20a1 1 0 0 0 1 1h.4a1 1 0 0 0 1-1v-3.16A5 5 0 0 0 18 12v-1.5h2V12a7 7 0 0 1-6 6.93V21h2a1 1 0 1 1 0 2h-8a1 1 0 1 1 0-2h2v-2.07A7 7 0 0 1 4 12v-1.5Z" />
+  </Solid>
+);
+
 /* ── navigation & chrome ─────────────────────────────────────────────── */
 
 export const HomeIcon = (props: SvgIconProps) => (

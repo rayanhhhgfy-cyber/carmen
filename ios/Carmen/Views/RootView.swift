@@ -17,9 +17,9 @@ struct RootView: View {
     @State private var selectedTab: Tab = .home
 
     /// Matches the frontend's drawer order: Home, Search, Queue, Library,
-    /// Settings — the queue is navigation, not player chrome.
+    /// Podcasts, Settings — the queue is navigation, not player chrome.
     enum Tab: Hashable {
-        case home, search, queue, library, settings
+        case home, search, queue, library, podcasts, settings
     }
 
     var body: some View {
@@ -52,6 +52,13 @@ struct RootView: View {
                 }
                 .tabItem { Label("Library", systemImage: "square.stack") }
                 .tag(Tab.library)
+
+                NavigationStack {
+                    PodcastsView()
+                        .carmenDestinations()
+                }
+                .tabItem { Label("Podcasts", systemImage: "mic") }
+                .tag(Tab.podcasts)
 
                 NavigationStack {
                     SettingsView(embeddedInTab: true)

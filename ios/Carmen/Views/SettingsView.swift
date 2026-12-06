@@ -120,6 +120,16 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle("Skip sponsor segments (SponsorBlock)", isOn: $settings.podcastSponsorBlock)
+            } header: {
+                Text("Podcasts")
+            } footer: {
+                Text(
+                    "Skips sponsor, self-promotion and interaction segments on YouTube-backed episodes, using the public SponsorBlock database (sponsor.ajay.app, CC BY-NC-SA 4.0). Off by default. RSS episodes have no YouTube id, so for them there is nothing to skip. Podcast audio itself comes straight from the publisher's feed, never from YouTube Music or the relay."
+                )
+            }
+
+            Section {
                 LabeledContent("Downloaded Songs", value: "\(downloads.downloadedIds.count)")
                 LabeledContent("Storage Used", value: downloads.totalSizeLabel)
                 if !downloads.downloadedIds.isEmpty {

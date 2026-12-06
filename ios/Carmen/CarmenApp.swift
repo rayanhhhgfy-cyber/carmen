@@ -21,6 +21,7 @@ struct CarmenApp: App {
     @State private var library = LibraryStore.shared
     @State private var player = Player.shared
     @State private var downloads = DownloadsStore.shared
+    @State private var podcasts = PodcastStore.shared
 
     var body: some Scene {
         WindowGroup {
@@ -29,6 +30,7 @@ struct CarmenApp: App {
                 .environment(library)
                 .environment(player)
                 .environment(downloads)
+                .environment(podcasts)
         }
     }
 }

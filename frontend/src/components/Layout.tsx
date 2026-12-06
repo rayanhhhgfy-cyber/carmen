@@ -22,6 +22,7 @@ import {
   HomeIcon,
   LibraryIcon,
   MusicNoteIcon,
+  PodcastIcon,
   QueueListIcon,
   SearchIcon,
   SettingsIcon,
@@ -40,6 +41,7 @@ const NAV_ITEMS: NavItem[] = [
   { label: 'Discover', path: '/discover', icon: MusicNoteIcon },
   { label: 'Queue', path: '/queue', icon: QueueListIcon },
   { label: 'Library', path: '/library', icon: LibraryIcon },
+  { label: 'Podcasts', path: '/podcasts', icon: PodcastIcon },
   { label: 'Stats', path: '/stats', icon: ChartIcon },
   { label: 'Settings', path: '/settings', icon: SettingsIcon },
 ];

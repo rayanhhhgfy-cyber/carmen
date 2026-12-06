@@ -111,6 +111,7 @@ final class SettingsStore {
         static let accent = "settings.accent"
         static let adaptiveAccent = "settings.adaptiveAccent"
         static let downloadLiveActivities = "settings.downloadLiveActivities"
+        static let podcastSponsorBlock = "settings.podcastSponsorBlock"
     }
 
     @ObservationIgnored private let defaults: UserDefaults = .standard
@@ -122,6 +123,7 @@ final class SettingsStore {
     private var _accentRaw: String
     private var _adaptiveAccentEnabled: Bool
     private var _downloadLiveActivitiesEnabled: Bool
+    private var _podcastSponsorBlock: Bool
 
     /// Server URL without a trailing slash; empty string means "use the default".
     var apiBase: String {
@@ -188,6 +190,17 @@ final class SettingsStore {
         }
     }
 
+    /// SponsorBlock for podcasts — skip sponsor / self-promo / interaction
+    /// segments on YouTube-backed episodes. Off by default; RSS episodes
+    /// carry no YouTube id, so for them there is nothing to skip.
+    var podcastSponsorBlock: Bool {
+        get { _podcastSponsorBlock }
+        set {
+            _podcastSponsorBlock = newValue
+            defaults.set(newValue, forKey: Key.podcastSponsorBlock)
+        }
+    }
+
     init() {
         _apiBase = defaults.string(forKey: Key.apiBase) ?? ""
         _lyricsProviderRaw = defaults.string(forKey: Key.lyricsProvider) ?? LyricsProvider.auto.rawValue
@@ -198,6 +211,8 @@ final class SettingsStore {
         _adaptiveAccentEnabled = defaults.object(forKey: Key.adaptiveAccent) as? Bool ?? true
         _downloadLiveActivitiesEnabled =
             defaults.object(forKey: Key.downloadLiveActivities) as? Bool ?? true
+        _podcastSponsorBlock =
+            defaults.object(forKey: Key.podcastSponsorBlock) as? Bool ?? false
     }
 
     /// Effective base URL (trimmed, default fallback) — build a client with it.

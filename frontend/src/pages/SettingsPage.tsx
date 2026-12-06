@@ -143,6 +143,7 @@ export default function SettingsPage() {
     smartDownloadFavPlaylists,
     smartDownloadWifiOnly,
     smartDownloadAllowMetered,
+    podcastSponsorBlock,
     smartDownloadExcludedPlaylists,
   } = useSettings();
   // The *effective* mode (manual toggle or the automatic low-battery
@@ -1106,7 +1107,35 @@ export default function SettingsPage() {
             </div>
             <span className="block text-xs leading-[1.4] text-muted">
               Applies from the next song. Downloaded songs always play from the device.
+              Podcast episodes are not affected: their audio comes straight from the
+              publisher&apos;s feed, never from YouTube Music or the relay.
             </span>
+          </div>
+        </Section>
+
+        <Section title="Podcasts">
+          <div className="flex flex-col gap-1">
+            <div className="flex flex-row items-center justify-between gap-4">
+              <div className="min-w-0">
+                <p className="m-0 text-sm leading-[1.43] font-semibold">
+                  Skip sponsor segments (SponsorBlock)
+                </p>
+                <span className="block text-xs leading-[1.4] text-muted">
+                  Skips sponsor, self-promotion and interaction segments on
+                  YouTube-backed episodes, using the public SponsorBlock
+                  database (sponsor.ajay.app, CC BY-NC-SA 4.0). Off by
+                  default. RSS episodes have no YouTube id, so for them
+                  there is nothing to skip — the toggle only fires for an
+                  episode with a YouTube twin.
+                </span>
+              </div>
+              <Switch
+                checked={podcastSponsorBlock}
+                onChange={(_, checked) => updateSettings({ podcastSponsorBlock: checked })}
+                inputProps={{ 'aria-label': 'Skip sponsor segments (SponsorBlock)' }}
+                className="shrink-0"
+              />
+            </div>
           </div>
         </Section>
 

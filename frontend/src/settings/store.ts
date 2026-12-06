@@ -48,6 +48,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   smartDownloadWifiOnly: true,
   smartDownloadAllowMetered: false,
   smartDownloadExcludedPlaylists: [],
+  podcastSponsorBlock: false,
 };
 
 const KEYS: SettingsKey[] = [
@@ -75,6 +76,7 @@ const KEYS: SettingsKey[] = [
   'smartDownloadWifiOnly',
   'smartDownloadAllowMetered',
   'smartDownloadExcludedPlaylists',
+  'podcastSponsorBlock',
 ];
 
 /** Pre-SQLite storage keys, read once so existing choices survive. */
@@ -155,6 +157,7 @@ function coerce(key: SettingsKey, raw: string): AppSettings[SettingsKey] {
     case 'smartDownloadLiked':
     case 'smartDownloadFavPlaylists':
     case 'smartDownloadAllowMetered':
+    case 'podcastSponsorBlock':
       // Absent = off: same opt-in rule as the original smart toggle.
       return raw === '1' || raw === 'true';
     case 'smartDownloadWifiOnly':
@@ -210,6 +213,7 @@ function serialize(key: SettingsKey, value: AppSettings[SettingsKey]): string {
     key === 'smartDownloadFavPlaylists' ||
     key === 'smartDownloadWifiOnly' ||
     key === 'smartDownloadAllowMetered' ||
+    key === 'podcastSponsorBlock' ||
     key === 'karaokeWords' ||
     key === 'cinematicMode' ||
     key === 'cinematicCover'

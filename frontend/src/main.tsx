@@ -92,6 +92,9 @@ async function bootstrap(): Promise<void> {
     hydrateSettings(),
     hydrateLibrary(),
     hydrateLocalLibrary(),
+    // Podcast follows + resume positions into the sync cache the player
+    // reads (see services/podcasts/store.ts).
+    import('./services/podcasts/store').then((m) => m.hydratePodcastStore()),
     // Battery reading for the low-battery auto mode — a device without one
     // simply keeps the mode manual (settings/battery.ts).
     startBatteryTracking(),

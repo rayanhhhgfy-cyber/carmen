@@ -2,12 +2,14 @@ import { useEffect, useRef } from 'react';
 import { HashRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 
 import Layout from './components/Layout';
+import EpisodeProgressSaver from './components/EpisodeProgressSaver';
 import ArtistPage from './pages/ArtistPage';
 import CollectionPage from './pages/CollectionPage';
 import DiscoverPage from './pages/DiscoverPage';
 import HomePage from './pages/HomePage';
 import LibraryPage from './pages/LibraryPage';
 import ManageDownloadsPage from './pages/ManageDownloadsPage';
+import PodcastsPage from './pages/PodcastsPage';
 import QueuePage from './pages/QueuePage';
 import SearchPage from './pages/SearchPage';
 import SettingsPage from './pages/SettingsPage';
@@ -79,6 +81,8 @@ export default function App() {
   return (
     <ThemeProvider>
       <PlayerProvider>
+        {/* Podcast resume positions + SponsorBlock skips (no UI). */}
+        <EpisodeProgressSaver />
         <HashRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
           <RoutePersistence />
           <RouteGuard />
@@ -94,6 +98,7 @@ export default function App() {
               <Route path="search" element={<SearchPage />} />
               <Route path="queue" element={<QueuePage />} />
               <Route path="library" element={<LibraryPage />} />
+              <Route path="podcasts" element={<PodcastsPage />} />
               <Route path="discover" element={<DiscoverPage />} />
               <Route path="stats" element={<StatsPage />} />
               <Route path="settings" element={<SettingsPage />} />

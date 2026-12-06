@@ -21,7 +21,13 @@
 import type { AudioSource } from '../offline/source';
 
 /** Every source the indicator can name; `null` (in the context) = idle. */
-export type PlaybackSourceId = 'downloaded' | 'carmen' | 'relay' | 'direct' | 'custom';
+export type PlaybackSourceId =
+  | 'downloaded'
+  | 'carmen'
+  | 'relay'
+  | 'direct'
+  | 'custom'
+  | 'podcast';
 
 /** The exact words the badge shows for each source. */
 export const PLAYBACK_SOURCE_LABELS: Record<PlaybackSourceId, string> = {
@@ -30,6 +36,7 @@ export const PLAYBACK_SOURCE_LABELS: Record<PlaybackSourceId, string> = {
   relay: 'Relay Server',
   direct: 'YouTube Music',
   custom: 'Carmen Server',
+  podcast: 'Podcast',
 };
 
 /** Host of the demo/relay server (see `api.ts`: `streamFallbackUrl`). */
@@ -60,7 +67,8 @@ export function playbackSourceForStreamUrl(url: string): PlaybackSourceId {
  * The indicator id for the source the element is on, or `null` when
  * there is no source. Asset/blob (downloaded file, stream cache) are
  * local, so both read "Downloaded" — the cache file is the song on the
- * device, not a server.
+ * device, not a server. A podcast enclosure reads "Podcast": the audio
+ * comes from the publisher's feed, not from any Carmen server.
  */
 export function playbackSourceForAudioSource(
   source: AudioSource | null,
@@ -72,6 +80,8 @@ export function playbackSourceForAudioSource(
       return 'downloaded';
     case 'innertube':
       return 'direct';
+    case 'podcast':
+      return 'podcast';
     case 'stream':
       return playbackSourceForStreamUrl(source.url);
   }

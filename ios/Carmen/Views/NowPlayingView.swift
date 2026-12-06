@@ -21,6 +21,7 @@
 //  appearance.
 //
 
+import AVKit
 import SwiftUI
 
 enum PlayerPanel: String, CaseIterable, Identifiable {
@@ -168,11 +169,15 @@ struct NowPlayingView: View {
 
     /// Motion video when the track has it, the static cover otherwise — both
     /// growing with the sheet so the player feels like it left the mini bar.
+    /// A video podcast episode shows its own video instead (same engine,
+    /// so the transport below stays in sync with the picture).
     @ViewBuilder
     private func artworkArea(for track: Track) -> some View {
         let expansion = player.expansion
         Group {
-            if let motionURL = player.motionArtworkURL {
+            if let videoPlayer = player.videoPlayer {
+                VideoPlayer(player: videoPlayer)
+            } else if let motionURL = player.motionArtworkURL {
                 MotionArtworkView(
                     urlString: motionURL,
                     artworkID: "carmen.\(track.album?.id ?? track.videoId)",

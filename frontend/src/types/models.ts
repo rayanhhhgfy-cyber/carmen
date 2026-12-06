@@ -275,6 +275,14 @@ export interface AppSettings {
    * favourited. Stored as a JSON array.
    */
   smartDownloadExcludedPlaylists: number[];
+  /**
+   * SponsorBlock for podcasts — skip sponsor / self-promo / interaction
+   * segments on YouTube-backed episodes (see
+   * `services/podcasts/sponsorblock.ts`). Off by default. RSS / iTunes
+   * episodes carry no YouTube id, so for them there is nothing to skip;
+   * the toggle only ever fires for an episode with a `youtubeVideoId`.
+   */
+  podcastSponsorBlock: boolean;
 }
 
 export type SettingsKey = keyof AppSettings;

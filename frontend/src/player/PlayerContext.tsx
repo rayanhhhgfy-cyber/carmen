@@ -49,6 +49,13 @@ import { normalizeList, normalizeTrack } from '../utils/track';
 import { usePlaybackPersistence } from './persistence';
 import { useMediaSession } from '../services/mediaSession';
 import { getCachedDirectUrl, resolveDirectStreamUrl } from '../services/innertube';
+import {
+  episodeAudioUrl,
+  getEpisodeProgressSync,
+  isEpisodeFinished,
+  isPodcastTrack,
+  podcastSourceFor,
+} from '../services/podcasts';
 import { playbackSourceForAudioSource, type PlaybackSourceId } from './sourceLabel';
 import {
   pickSyncRemoteSource,
@@ -101,9 +108,9 @@ function remoteSourceFor(videoId: string): AudioSource {
   return source ?? { url: streamUrl(videoId), kind: 'stream' };
 }
 
-/** Whether a source is a live network stream (Render relay or direct InnerTube). */
+/** Whether a source is a live network stream (Render relay, direct InnerTube, or a podcast enclosure). */
 function isRemoteSource(source: AudioSource): boolean {
-  return source.kind === 'stream' || source.kind === 'innertube';
+  return source.kind === 'stream' || source.kind === 'innertube' || source.kind === 'podcast';
 }
 
 /**
@@ -938,9 +945,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         // Same gesture gate as play() below: the graph may only start
         // inside the tap on iOS Safari (see togglePlay).
         audioEngineRef.current?.resume();
+        // Podcast episodes play their enclosure straight from the
+        // publisher's feed — the music ladder (`remoteSourceFor`) must
+        // never see a `PODURL:` id (it would send it to `/stream`).
         const primed =
           localAssetSource(track.videoId) ??
           cachedStreamSource(track.videoId) ??
+          podcastSourceFor(track) ??
           remoteSourceFor(track.videoId);
         sourceRef.current = primed;
         tapPrimeRef.current = { videoId: track.videoId, url: primed.url };
@@ -1097,6 +1108,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const element = new Audio();
     element.preload = 'auto';
     preloadRef.current = { videoId: track.videoId, element };
+    // A podcast episode preloads its enclosure directly — the music
+    // ladder must never see a `PODURL:` id.
+    const episodeUrl = episodeAudioUrl(track);
+    if (episodeUrl) {
+      element.src = episodeUrl;
+      element.load();
+      return;
+    }
     // Resolve the direct InnerTube URL first: when it wins, the preload
     // warms the exact URL the player will prime with (see
     // `remoteSourceFor` — the resolve also fills the URL cache), so the
@@ -1163,6 +1182,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const seconds = audioSettings.crossfadeSeconds;
       if (seconds <= 0 || crossfadeRef.current) return;
       if (repeat === 'one') return;
+      // Speech does not crossfade: an episode on either side of the
+      // boundary advances cleanly instead, and the watchdog handles it.
+      if (isPodcastTrack(track) || isPodcastTrack(current)) return;
       const timerState = sleepTimerRef.current;
       if (timerState?.status === 'fading') return;
       if (timerState?.status === 'counting' && timerState.option === 'end-of-track') return;
@@ -1356,6 +1378,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setBuffering(true);
     setBuffered(0);
 
+    // Podcast resume: a saved position from an earlier session picks
+    // the episode up where it stopped (a finished episode was already
+    // cleared by the progress saver, so this never replays the end).
+    if (resumeRef.current === null && isPodcastTrack(current)) {
+      const saved = getEpisodeProgressSync(current.videoId);
+      if (
+        saved &&
+        saved.positionSecs > 10 &&
+        !isEpisodeFinished(saved.positionSecs, saved.durationSecs)
+      ) {
+        resumeRef.current = saved.positionSecs;
+      }
+    }
+
     const load = async () => {
       // Offline first, same chain as the WebView: the asset protocol where
       // one exists, the IndexedDB blob where it doesn't (browser / iOS),
@@ -1375,6 +1411,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // has not started yet, the element swaps to it.
       let local = localAssetSource(current.videoId);
       if (!local) local = cachedStreamSource(current.videoId);
+      // Podcast episodes play their enclosure straight from the
+      // publisher's feed (see the playTrack prime above) — never the
+      // music ladder, never the direct-resolve swap below (that leg is
+      // `stream`-only), and never the stream cache fill.
+      const podcast = podcastSourceFor(current);
       // Remote leg: a cached direct URL first, the Render relay otherwise
       // (see `remoteSourceFor`). The direct resolve itself runs below, in
       // the background, when the relay was picked.
@@ -1392,7 +1433,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         (adoption.source.url === (local ?? remoteSourceFor(current.videoId)).url ||
           !audio.paused);
       if (adopted && adoption) adoptedRef.current = null;
-      const source: AudioSource = adopted && adoption ? adoption.source : (local ?? remoteSourceFor(current.videoId));
+      const source: AudioSource = adopted && adoption ? adoption.source : (local ?? podcast ?? remoteSourceFor(current.videoId));
       if (cancelled) return;
       sourceRef.current = source;
       setPlaybackSource(playbackSourceForAudioSource(source));
@@ -1550,6 +1591,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setMeta(null);
       return undefined;
     }
+    // Podcast episodes have no `/browsing/track` payload and no lyrics
+    // to fetch — the feed already carries everything the player shows.
+    if (isPodcastTrack(current)) {
+      setMeta(null);
+      return undefined;
+    }
     let cancelled = false;
     const provider: LyricsProvider = lyricsProvider || 'auto';
 
@@ -1632,6 +1679,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (!videoId) {
       setRelated([]);
       setRelatedFor(null);
+      return undefined;
+    }
+    // No related-songs station for episodes — the queue is the show's
+    // own episode list, set by the Podcasts page.
+    if (isPodcastTrack(current)) {
+      setRelated([]);
+      setRelatedFor(videoId);
       return undefined;
     }
     let cancelled = false;

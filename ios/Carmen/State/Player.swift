@@ -43,7 +43,7 @@ private func repeatModeSymbol(_ mode: RepeatMode) -> String {
 /// Render relay when it runs on Rayyan's Render host, the demo relay
 /// when it runs on the demo host, and a custom server otherwise.
 enum PlaybackSource: String, Sendable {
-    case downloaded, direct, render, relay, custom
+    case downloaded, direct, render, relay, custom, podcast
 
     var label: String {
         switch self {
@@ -52,6 +52,7 @@ enum PlaybackSource: String, Sendable {
         case .render: return "Render Relay"
         case .relay: return "Relay Server"
         case .custom: return "Carmen Server"
+        case .podcast: return "Podcast"
         }
     }
 
@@ -190,6 +191,11 @@ final class Player {
     private var directResolveTask: Task<Void, Never>?
     private var lastActivityPush: Date = .distantPast
     private var lastResumeSave: Date = .distantPast
+    private var lastEpisodeProgressSave: Date = .distantPast
+    /// SponsorBlock segments for the current episode (YouTube twins only)
+    /// and which of them this play already skipped.
+    private var sponsorBlockSegments: [SponsorBlockSegment] = []
+    private var sponsorBlockSkipped: [Bool] = []
     private var lastNowPlayingSync: Date = .distantPast
     private var streamBroken = false
     /// Silent restarts spent on a dead connection — the error banner only
@@ -615,9 +621,13 @@ final class Player {
         persistResume()
         syncNowPlaying()
         pushLiveActivity(force: true)
-        loadLyrics(for: track)
-        loadRelated(for: track)
-        resolveMotionArtwork(for: track)
+        // Episodes have no lyrics, no related station and no motion
+        // artwork — the feed already carries everything the player shows.
+        if !isPodcastVideoId(track.videoId) {
+            loadLyrics(for: track)
+            loadRelated(for: track)
+            resolveMotionArtwork(for: track)
+        }
         updateRemoteCommands()
         DebugLog.log(
             "player",
@@ -677,6 +687,16 @@ final class Player {
         if let local = DownloadsStore.shared.audioURL(videoId: track.videoId) {
             playbackSource = .downloaded
             startItem(AVPlayerItem(url: local), for: track)
+            return
+        }
+
+        // Podcast episode: the enclosure straight from the publisher's
+        // feed — no InnerTube resolve, no relay, no stream cache. The
+        // playback-source mode does not apply to it.
+        if let episodeURL = PodcastStore.shared.enclosureURL(for: track.videoId) {
+            playbackSource = .podcast
+            loadSponsorBlock(for: track)
+            startItem(AVPlayerItem(url: episodeURL), for: track)
             return
         }
 
@@ -873,10 +893,69 @@ final class Player {
         let seconds = AudioSettingsStore.shared.crossfadeSeconds
         guard seconds > 0, crossfade == nil, isPlaying, repeatMode != .one else { return }
         guard duration > 0, currentTime > 0 else { return }
+        // Speech does not crossfade: an episode on either side of the
+        // boundary advances cleanly instead.
+        if let track = current, isPodcastVideoId(track.videoId) { return }
         let remaining = duration - currentTime
         guard remaining <= seconds, remaining > 0.25 else { return }
-        guard let next = peekNextIndex() else { return }
+        guard let next = peekNextIndex(), !isPodcastVideoId(queue[next].videoId) else { return }
         startCrossfade(to: next)
+    }
+
+    /// SponsorBlock segments for the current episode (YouTube twins
+    /// only — RSS episodes carry no YouTube id, so this stays empty for
+    /// them). Fetched once per episode, only when the setting is on.
+    private func loadSponsorBlock(for track: Track) {
+        sponsorBlockSegments = []
+        sponsorBlockSkipped = []
+        guard SettingsStore.shared.podcastSponsorBlock,
+            let youtubeId = PodcastStore.shared.episode(for: track.videoId)?.youtubeVideoId
+        else { return }
+        Task {
+            let segments = await SponsorBlock.fetchSegments(videoId: youtubeId)
+            guard self.current?.videoId == track.videoId else { return }
+            self.sponsorBlockSegments = segments
+            self.sponsorBlockSkipped = segments.map { _ in false }
+        }
+    }
+
+    /// Save the episode's playhead every 5 s while it plays, so a later
+    /// session resumes where it stopped. A finished episode has its
+    /// progress cleared by the store, so replaying starts from the top.
+    private func maybeSaveEpisodeProgress() {
+        guard let track = current, isPodcastVideoId(track.videoId), isPlaying else { return }
+        guard Date().timeIntervalSince(lastEpisodeProgressSave) > 5 else { return }
+        lastEpisodeProgressSave = Date()
+        PodcastStore.shared.saveProgress(
+            episodeId: track.videoId,
+            position: currentTime,
+            duration: duration > 0 ? duration : nil
+        )
+    }
+
+    /// Skip the sponsor segment the playhead is inside (once per segment).
+    private func maybeSkipSponsorSegment() {
+        guard let track = current, isPodcastVideoId(track.videoId), isPlaying,
+            !sponsorBlockSegments.isEmpty
+        else { return }
+        let index = SponsorBlock.skipAt(
+            segments: sponsorBlockSegments,
+            skipped: sponsorBlockSkipped,
+            position: currentTime
+        )
+        guard let index else { return }
+        sponsorBlockSkipped[index] = true
+        seek(to: sponsorBlockSegments[index].end)
+    }
+
+    /// The AVPlayer for the inline video surface, when the current track
+    /// is a video podcast episode — the same engine, so play/pause stay
+    /// in sync with the Now Playing controls.
+    var videoPlayer: AVPlayer? {
+        guard let track = current,
+            PodcastStore.shared.isVideoEpisode(videoId: track.videoId)
+        else { return nil }
+        return engine
     }
 
     /// Start the overlap into `queue[index]`: the track loads on the
@@ -1079,6 +1158,8 @@ final class Player {
                 if Date().timeIntervalSince(self.lastResumeSave) > 5 {
                     self.persistResume()
                 }
+                self.maybeSaveEpisodeProgress()
+                self.maybeSkipSponsorSegment()
                 self.maybeStartCrossfade()
             }
         }

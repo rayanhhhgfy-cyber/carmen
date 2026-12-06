@@ -185,6 +185,31 @@ final class DownloadsStore {
         DownloadActivityController.shared.start(track: track, videoId: id)
     }
 
+    /// Start saving one podcast episode: same background session, but the
+    /// enclosure straight from the publisher's feed instead of `/stream`.
+    /// The id is already filesystem-safe (`PODURL:` + hash).
+    func downloadEpisode(_ episode: PodcastEpisode) {
+        let track = episode.asTrack()
+        let id = track.videoId
+        guard !downloadedIds.contains(id), downloadTasks[id] == nil else { return }
+        failedIds.remove(id)
+        guard let url = URL(string: episode.enclosureURL) else {
+            DebugLog.log("downloads", "failed episode \(id): bad enclosure url")
+            failedIds.insert(id)
+            return
+        }
+        states[id] = .running(progress: 0)
+        activeTracks[id] = track
+        persistActiveTracks()
+
+        let task = backgroundSession.downloadTask(with: URLRequest(url: url))
+        task.taskDescription = id
+        downloadTasks[id] = task
+        task.resume()
+        DebugLog.log("downloads", "started episode \(id)")
+        DownloadActivityController.shared.start(track: track, videoId: id)
+    }
+
     /// Dismiss the failure flag behind a download alert.
     func acknowledgeFailure(_ videoId: String) {
         failedIds.remove(videoId)
@@ -298,7 +323,17 @@ final class DownloadsStore {
             }
 
             // 2. Enriched payload + lyrics — the offline source of truth.
-            if let detail = try? await api.trackDetail(id, provider: nil),
+            // A podcast episode has no `/browsing/track` payload: its own
+            // Track JSON is the track.json, so `track(for:)` and the
+            // Downloads list keep working offline.
+            if isPodcastVideoId(id) {
+                if let trackData = try? JSONEncoder().encode(track) {
+                    try? trackData.write(
+                        to: directory(for: id).appendingPathComponent("track.json"),
+                        options: .atomic
+                    )
+                }
+            } else if let detail = try? await api.trackDetail(id, provider: nil),
                 let payload = try? JSONEncoder().encode(detail)
             {
                 try? payload.write(
@@ -340,8 +375,18 @@ final class DownloadsStore {
     // MARK: Artwork / lyrics helpers
 
     /// Best square-ish cover: ytimg chain first (same order as the web
-    /// client), then whatever the payload carried.
+    /// client), then whatever the payload carried. Podcast episodes have
+    /// no ytimg cover — their own artwork is the only candidate.
     private static func fetchArtwork(_ track: Track) async -> (Data, String)? {
+        if isPodcastVideoId(track.videoId) {
+            guard let urlString = track.artwork ?? track.artworkAlt,
+                let url = URL(string: urlString),
+                let (data, response) = try? await session.data(from: url),
+                (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty
+            else { return nil }
+            let mime = (response as? HTTPURLResponse)?.mimeType ?? "image/jpeg"
+            return (data, imageExtension(mime))
+        }
         var candidates = [
             "https://i.ytimg.com/vi/\(track.videoId)/maxresdefault.jpg",
             "https://i.ytimg.com/vi/\(track.videoId)/sddefault.jpg",

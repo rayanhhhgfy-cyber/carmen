@@ -60,6 +60,15 @@ describe('playbackSourceForAudioSource', () => {
     expect(playbackSourceForAudioSource(RELAY_STREAM)).toBe('relay');
   });
 
+  it('maps a podcast enclosure to "podcast", never to a music server', () => {
+    expect(
+      playbackSourceForAudioSource({
+        url: 'https://cdn.example.com/ep.mp3',
+        kind: 'podcast',
+      }),
+    ).toBe('podcast');
+  });
+
   it('returns null when there is no source', () => {
     expect(playbackSourceForAudioSource(null)).toBeNull();
   });
@@ -96,7 +105,14 @@ describe('playbackSourceForAudioSource', () => {
 
 describe('PLAYBACK_SOURCE_LABELS', () => {
   it('gives every source a short, non-empty label', () => {
-    const ids: PlaybackSourceId[] = ['downloaded', 'carmen', 'relay', 'direct', 'custom'];
+    const ids: PlaybackSourceId[] = [
+      'downloaded',
+      'carmen',
+      'relay',
+      'direct',
+      'custom',
+      'podcast',
+    ];
     for (const id of ids) {
       expect(PLAYBACK_SOURCE_LABELS[id]).toBeTruthy();
     }
@@ -106,6 +122,7 @@ describe('PLAYBACK_SOURCE_LABELS', () => {
       relay: 'Relay Server',
       direct: 'YouTube Music',
       custom: 'Carmen Server',
+      podcast: 'Podcast',
     });
   });
 });
