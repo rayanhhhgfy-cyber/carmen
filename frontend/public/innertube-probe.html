@@ -22,6 +22,14 @@
         proxy leg works; if it 502s, YouTube is bot-checking Vercel's
         IPs too and /stream stays the fallback.
 
+  PARKED 2026-12-06: the live verdict is that Vercel's IPs are
+  bot-checked for anonymous /player calls GENERALLY — Kifak Inta AND
+  Nassam (which plays fine via Render) both fail on all three clients,
+  twice. The proxy is therefore OUT of the web playback chain (the
+  player goes straight to Render /stream, no dead hop); this page
+  stays only as the diagnostic for the proxy function itself, and for
+  the day someone re-enables it with a fresh decision.
+
   How to run: open https://carmen-cyan.vercel.app/innertube-probe.html
   (or the same path on any deployment of this site) in a real browser,
   wait for the verdict line, and report it back. The video id defaults
@@ -54,8 +62,11 @@
   proxy (<code>/api/innertube/player</code>). The old direct calls to
   <code>music.youtube.com</code> are kept below only as documentation of
   why they fail (CORS RED, 2026-12-06) — the web app no longer makes
-  them. Results print below and to the console. Nothing is played and
-  nothing is uploaded.
+  them. <strong>PARKED 2026-12-06:</strong> Vercel's IPs are bot-checked
+  for anonymous /player calls generally, so the proxy is out of the
+  playback chain (the player goes straight to Render /stream) and this
+  page is now a diagnostic only. Results print below and to the console.
+  Nothing is played and nothing is uploaded.
 </p>
 <label>
   Video id:

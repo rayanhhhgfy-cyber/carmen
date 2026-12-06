@@ -1,16 +1,20 @@
 /**
  * Tests for the same-origin InnerTube proxy client (`innertube.ts`):
  * format picking, the client registry, the player-body shape, and the
- * proxy resolve (one POST to the app's own origin — the browser never
- * touches music.youtube.com). Every fetch is mocked — the live network
- * is never touched here; the real-browser check is
- * `public/innertube-probe.html`.
+ * proxy resolve. PARKED 2026-12-06: the live verdict is that Vercel's
+ * IPs are bot-checked for anonymous /player calls generally, so the
+ * proxy is out of the web playback chain — `resolveDirectStreamUrl`
+ * returns null without any network call and the player goes straight
+ * to Render /stream. The pure helpers below still document the exact
+ * shape the proxy (still deployed, still probed by
+ * `public/innertube-probe.html`) mirrors, so re-enabling it later is
+ * a deliberate change, not a rewrite. Every fetch is mocked — the live
+ * network is never touched here.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   buildPlayerBody,
-  getCachedDirectUrl,
   getLastInnertubeAttempts,
   INNERTUBE_PROXY_URL,
   INNERTUBE_STREAM_CLIENTS,
@@ -57,61 +61,6 @@ function createMockFetch(
     return result as unknown as Response;
   });
   return { fetchMock, calls };
-}
-
-/** A proxy 200 body for a VISIONOS resolve (itag 140). */
-function proxySuccess(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    url: 'https://googlevideo.example/m4a140',
-    itag: 140,
-    client: 'VISIONOS',
-    expiresInSeconds: '21540',
-    attempts: [
-      {
-        client: 'VISIONOS',
-        contentType: 'application/json',
-        httpStatus: 200,
-        status: 'OK',
-        reason: 'OK',
-        ms: 420,
-      },
-    ],
-    visitorDataRefreshed: false,
-    ...overrides,
-  };
-}
-
-/** A proxy 502 body: every client bot-checked. */
-function proxyFailure(): Record<string, unknown> {
-  return {
-    error: "InnerTube could not resolve a stream URL: Sign in to confirm you're not a bot",
-    attempts: [
-      {
-        client: 'VISIONOS',
-        contentType: 'application/json',
-        httpStatus: 200,
-        status: 'UNPLAYABLE',
-        reason: "Sign in to confirm you're not a bot",
-        ms: 380,
-      },
-      {
-        client: 'TVHTML5_SIMPLY',
-        contentType: 'application/json',
-        httpStatus: 200,
-        status: 'UNPLAYABLE',
-        reason: "Sign in to confirm you're not a bot",
-        ms: 410,
-      },
-      {
-        client: 'WEB_REMIX',
-        contentType: 'application/json',
-        httpStatus: 200,
-        status: 'UNPLAYABLE',
-        reason: "Sign in to confirm you're not a bot",
-        ms: 390,
-      },
-    ],
-  };
 }
 
 function depsFor(fetchMock: unknown): InnertubeDeps {
@@ -243,174 +192,60 @@ describe('client registry', () => {
   });
 });
 
-describe('resolveDirectStreamUrl (proxy)', () => {
-  it('resolves with one POST to the same-origin proxy', async () => {
-    const { fetchMock, calls } = createMockFetch(() => mockResponse(proxySuccess()));
+describe('resolveDirectStreamUrl (proxy — PARKED 2026-12-06)', () => {
+  it('returns null without any network call while the proxy is parked', async () => {
+    // Even a fetch that WOULD have resolved is never called: the
+    // parked resolve must not add a dead hop before the /stream
+    // fallback. Live verdict 2026-12-06: Vercel's IPs are bot-checked
+    // for anonymous /player calls generally, so the proxy resolves
+    // nothing and calling it only cost ~1.6s of latency per play.
+    const { fetchMock, calls } = createMockFetch(() =>
+      mockResponse({
+        url: 'https://googlevideo.example/m4a140',
+        itag: 140,
+        client: 'VISIONOS',
+        attempts: [],
+      }),
+    );
     const result = await resolveDirectStreamUrl('RYUsdVmMxxc', depsFor(fetchMock));
-    expect(result).not.toBeNull();
-    expect(result!.url).toBe('https://googlevideo.example/m4a140');
-    expect(result!.itag).toBe(140);
-    expect(result!.client).toBe('VISIONOS');
-    expect(result!.attempts).toHaveLength(1);
-    expect(result!.attempts[0]!.status).toBe('OK');
-    // Exactly one call, to the proxy — no direct YouTube call anywhere.
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe('/api/innertube/player');
-    expect(calls[0]!.init?.method).toBe('POST');
-    expect(JSON.parse(String(calls[0]!.init?.body ?? '{}'))).toEqual({
-      videoId: 'RYUsdVmMxxc',
-    });
-    expect(calls.every((c) => !c.url.includes('youtube.com'))).toBe(true);
-    // The URL is cached for the player's synchronous prime.
-    expect(getCachedDirectUrl('RYUsdVmMxxc')?.url).toBe('https://googlevideo.example/m4a140');
-    // The proxy's per-client attempts surface in the diagnostics.
-    expect(getLastInnertubeAttempts()).toHaveLength(1);
-    expect(getLastInnertubeAttempts()[0]!.client).toBe('VISIONOS');
-  });
-
-  it('returns null on a proxy 502 and surfaces the proxy attempts — without latching', async () => {
-    const { fetchMock } = createMockFetch(() =>
-      mockResponse(proxyFailure(), { ok: false, status: 502 }),
-    );
-    const result = await resolveDirectStreamUrl('abc123', depsFor(fetchMock));
     expect(result).toBeNull();
+    expect(calls).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+    // Parked is not a latch: nothing is recorded as a failure.
     expect(isDirectUnavailable()).toBe(false);
-    const attempts = getLastInnertubeAttempts();
-    expect(attempts).toHaveLength(3);
-    expect(attempts.map((a) => a.client)).toEqual([
-      'VISIONOS',
-      'TVHTML5_SIMPLY',
-      'WEB_REMIX',
-    ]);
-    expect(attempts[0]!.reason).toContain("Sign in to confirm");
+    expect(getLastInnertubeAttempts()).toHaveLength(0);
   });
 
-  it('returns null on a proxy 400 (bad videoId) without latching', async () => {
-    const { fetchMock } = createMockFetch(() =>
-      mockResponse({ error: 'missing or invalid videoId' }, { ok: false, status: 400 }),
+  it('returns null on a repeat resolve, still without any network call', async () => {
+    const { fetchMock, calls } = createMockFetch(() =>
+      mockResponse({ url: 'https://googlevideo.example/m4a140' }),
     );
     expect(await resolveDirectStreamUrl('abc123', depsFor(fetchMock))).toBeNull();
-    expect(isDirectUnavailable()).toBe(false);
-  });
-
-  it('latches "direct unavailable" when the proxy itself is unreachable (transport error)', async () => {
-    const { fetchMock, calls } = createMockFetch(() => new TypeError('Failed to fetch'));
-    const deps = depsFor(fetchMock);
-    expect(await resolveDirectStreamUrl('abc123', deps)).toBeNull();
-    expect(isDirectUnavailable()).toBe(true);
-    const callsAfterFirst = calls.length;
-    // A latched resolve performs no network at all.
-    expect(await resolveDirectStreamUrl('other456', deps)).toBeNull();
-    expect(calls).toHaveLength(callsAfterFirst);
-  });
-
-  it('does NOT latch on a proxy timeout (AbortError) — the proxy may just be slow once', async () => {
-    const { fetchMock } = createMockFetch(() => {
-      const error = new Error('The operation timed out.');
-      error.name = 'AbortError';
-      return error;
-    });
     expect(await resolveDirectStreamUrl('abc123', depsFor(fetchMock))).toBeNull();
-    expect(isDirectUnavailable()).toBe(false);
-  });
-
-  it('returns the cached URL without any network on a repeat resolve', async () => {
-    const { fetchMock, calls } = createMockFetch(() => mockResponse(proxySuccess()));
-    const deps = depsFor(fetchMock);
-    const first = await resolveDirectStreamUrl('abc123', deps);
-    expect(first).not.toBeNull();
-    const callsAfterFirst = calls.length;
-    const second = await resolveDirectStreamUrl('abc123', deps);
-    expect(second?.url).toBe(first!.url);
-    expect(calls).toHaveLength(callsAfterFirst);
+    expect(calls).toHaveLength(0);
   });
 
   it('throws only for a caller bug (empty videoId), never for a failed resolve', async () => {
     const { fetchMock } = createMockFetch(() => new TypeError('Failed to fetch'));
     await expect(resolveDirectStreamUrl('', depsFor(fetchMock))).rejects.toThrow('empty videoId');
   });
-
-  it('carries the Phase 5 video fields through and caches them', async () => {
-    const { fetchMock } = createMockFetch(() =>
-      mockResponse(
-        proxySuccess({
-          videoUrl: 'https://googlevideo.example/video136',
-          videoItag: 136,
-          hasVideo: true,
-        }),
-      ),
-    );
-    const result = await resolveDirectStreamUrl('RYUsdVmMxxc', depsFor(fetchMock));
-    expect(result!.videoUrl).toBe('https://googlevideo.example/video136');
-    expect(result!.videoItag).toBe(136);
-    expect(result!.hasVideo).toBe(true);
-    // The cached entry carries the video fields too (the player's
-    // synchronous prime reads them without a second resolve).
-    const cached = getCachedDirectUrl('RYUsdVmMxxc');
-    expect(cached?.videoUrl).toBe('https://googlevideo.example/video136');
-    expect(cached?.videoItag).toBe(136);
-    expect(cached?.hasVideo).toBe(true);
-  });
-
-  it('parses hasVideo false (a /player OK answer with no video format)', async () => {
-    const { fetchMock } = createMockFetch(() =>
-      mockResponse(proxySuccess({ videoUrl: null, videoItag: null, hasVideo: false })),
-    );
-    const result = await resolveDirectStreamUrl('abc123', depsFor(fetchMock));
-    expect(result!.videoUrl).toBeNull();
-    expect(result!.videoItag).toBeNull();
-    expect(result!.hasVideo).toBe(false);
-  });
-
-  it('treats missing video fields as unknown, not absent', async () => {
-    const { fetchMock } = createMockFetch(() => mockResponse(proxySuccess()));
-    const result = await resolveDirectStreamUrl('abc123', depsFor(fetchMock));
-    expect(result!.videoUrl).toBeNull();
-    expect(result!.videoItag).toBeNull();
-    expect(result!.hasVideo).toBeNull();
-  });
 });
 
-describe('resolveDirectVideoUrl (Phase 5)', () => {
-  it('returns the video URL + hasVideo from the same proxy resolve', async () => {
-    const { fetchMock, calls } = createMockFetch(() =>
-      mockResponse(
-        proxySuccess({
-          videoUrl: 'https://googlevideo.example/video136',
-          videoItag: 136,
-          hasVideo: true,
-        }),
-      ),
-    );
-    const video = await resolveDirectVideoUrl('RYUsdVmMxxc', depsFor(fetchMock));
-    expect(video).toEqual({
-      videoUrl: 'https://googlevideo.example/video136',
-      videoItag: 136,
-      hasVideo: true,
-    });
-    // One POST total — the video rides the audio resolve, never a second call.
-    expect(calls).toHaveLength(1);
-  });
-
-  it('returns hasVideo false when the proxy says the track has no video', async () => {
-    const { fetchMock } = createMockFetch(() =>
-      mockResponse(proxySuccess({ videoUrl: null, videoItag: null, hasVideo: false })),
-    );
-    expect(await resolveDirectVideoUrl('abc123', depsFor(fetchMock))).toEqual({
-      videoUrl: null,
-      videoItag: null,
-      hasVideo: false,
-    });
-  });
-
-  it('returns all-null when the proxy never answers (unknown, not absent)', async () => {
-    const { fetchMock } = createMockFetch(() =>
-      mockResponse(proxyFailure(), { ok: false, status: 502 }),
-    );
-    expect(await resolveDirectVideoUrl('abc123', depsFor(fetchMock))).toEqual({
+describe('resolveDirectVideoUrl (Phase 5 — PARKED)', () => {
+  it('returns all-null without any network call while the proxy is parked (unknown, not absent)', async () => {
+    // The caller falls back to the YouTube embed on this answer —
+    // the transport that actually plays on the web today.
+    const { fetchMock, calls } = createMockFetch(() => mockResponse({}));
+    expect(await resolveDirectVideoUrl('RYUsdVmMxxc', depsFor(fetchMock))).toEqual({
       videoUrl: null,
       videoItag: null,
       hasVideo: null,
     });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('throws only for a caller bug (empty videoId)', async () => {
+    const { fetchMock } = createMockFetch(() => new TypeError('Failed to fetch'));
+    await expect(resolveDirectVideoUrl('', depsFor(fetchMock))).rejects.toThrow('empty videoId');
   });
 });

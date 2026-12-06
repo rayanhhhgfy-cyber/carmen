@@ -2,6 +2,25 @@
  * InnerTube stream resolution through the app's own same-origin proxy —
  * the browser NEVER calls YouTube cross-origin again.
  *
+ * PARKED 2026-12-06 — the proxy is OUT of the web playback chain.
+ * Live verdict (curled from the deployed endpoint): Vercel's IPs are
+ * bot-checked for anonymous /player calls GENERALLY, not just for one
+ * song — Kifak Inta AND Nassam (which plays fine via Render) both fail
+ * on all three clients, twice (VISIONOS UNPLAYABLE, TVHTML5_SIMPLY
+ * UNPLAYABLE, WEB_REMIX LOGIN_REQUIRED). The proxy resolves nothing
+ * anonymously, so calling it on every play only added ~1.6s of dead
+ * latency before the Render fallback. `resolveDirectStreamUrl` below
+ * therefore returns null immediately — the player goes straight to
+ * Render `/stream`, and music videos fall back to the YouTube embed
+ * (Phase 5's unknown-availability path). The proxy function
+ * (`api/innertube/player.ts`) stays DEPLOYED and this module keeps the
+ * client registry, the pure helpers and the cache/latch machinery, so
+ * re-enabling it later is a small, deliberate change — but it must
+ * never silently re-enter the default path. Re-enable only with a
+ * fresh decision (non-datacenter egress, a logged-in path, or a
+ * PO-token path). The probe page (`public/innertube-probe.html`)
+ * stays as the diagnostic for the proxy itself.
+ *
  * Why: the CORS verdict (2026-12-06, origin carmen-cyan.vercel.app) is
  * RED on every direct probe shape — the browser's preflight to
  * music.youtube.com is refused and the simple text/plain request is
@@ -43,12 +62,16 @@
  * which the proxy does not generate — it answers UNPLAYABLE without
  * them, and the ladder then falls back to `/stream`.
  *
- * Fallback order (unchanged): this resolve is the first remote source
- * in the playback ladder; the Render `/stream` path stays as the
- * fallback after it. A proxy 502 (bot-checked on Vercel's IPs too —
- * the honest risk, see `api/innertube/player.ts`) is a per-video
- * refusal, NOT a transport failure, so it never latches: the next song
- * still tries the proxy first.
+ * Fallback order (PARKED 2026-12-06): this resolve used to be the
+ * first remote source in the playback ladder, with the Render
+ * `/stream` path as the fallback after it. The proxy is now parked
+ * (see the note at the top of this file) — `resolveDirectStreamUrl`
+ * returns null immediately, so Render `/stream` IS the first remote
+ * source and there is no dead hop in the default path. A proxy 502
+ * (bot-checked on Vercel's IPs) is a per-video refusal, NOT a
+ * transport failure, so it never latched: the next song still tried
+ * the proxy first — that behaviour is preserved in the code for the
+ * day the proxy is re-enabled.
  *
  * Unit tests: `services/innertube.test.ts` (mocked fetch only — the live
  * network is never touched in tests). The real-browser check is
@@ -129,6 +152,19 @@ export const INNERTUBE_PROXY_URL = '/api/innertube/player';
 
 /** The proxy caps its own resolve at ~9s; the browser waits a little longer. */
 export const INNERTUBE_PROXY_TIMEOUT_MS = 20000;
+
+/**
+ * PARKED 2026-12-06 — the same-origin proxy is out of the web playback
+ * chain (live verdict: Vercel's IPs are bot-checked for anonymous
+ * /player calls generally — Kifak Inta AND Nassam both fail on all
+ * clients, twice). While this is true, `resolveDirectStreamUrl`
+ * returns null without any network call and the player goes straight
+ * to Render `/stream`. Flip it back to false only with a fresh
+ * decision (non-datacenter egress, a logged-in path, or a PO-token
+ * path) — the proxy function stays deployed and the whole resolve
+ * below stays intact as the re-enable path.
+ */
+export const INNERTUBE_PROXY_PARKED = true;
 
 /** One `/player` attempt, kept for diagnostics (mirrors the server tier's per-client log lines). */
 export interface InnertubeAttempt {
@@ -302,9 +338,10 @@ function rememberDirectUrl(
 /**
  * A fresh direct URL for *videoId* resolved earlier this session (by the
  * next-track preload, or a previous play) — the synchronous read the
- * player's tap-gesture prime uses. Null when nothing fresh is cached:
- * the prime then goes to the Render stream and the load effect tries
- * the proxy resolve in the background instead.
+ * player's tap-gesture prime uses. Null when nothing fresh is cached.
+ * (While the proxy is parked — 2026-12-06 — no resolve ever fills the
+ * cache, so this always returns null in practice; the cache stays for
+ * the day the proxy is re-enabled.)
  */
 export function getCachedDirectUrl(
   videoId: string,
@@ -399,12 +436,28 @@ function isAttemptArray(value: unknown): value is InnertubeAttempt[] {
  * the caller falls back to the Render `/stream` path. Never throws for
  * a failed resolve (only for a caller bug, e.g. an empty videoId);
  * every failure reason is recorded in `getLastInnertubeAttempts()`.
+ *
+ * PARKED 2026-12-06 (live verdict: Vercel's IPs are bot-checked for
+ * anonymous /player calls generally — Kifak Inta AND Nassam both fail
+ * on all clients, twice): this function returns null immediately and
+ * makes NO network call, so the player goes straight to Render
+ * `/stream` with no dead hop. The whole proxy resolve below is kept
+ * intact (unreachable while parked) so re-enabling it later is one
+ * deliberate change, not a rewrite.
  */
 export async function resolveDirectStreamUrl(
   videoId: string,
   deps?: InnertubeDeps,
 ): Promise<DirectStreamResult | null> {
   if (!videoId) throw new Error('resolveDirectStreamUrl: empty videoId');
+  if (INNERTUBE_PROXY_PARKED) {
+    // PARKED 2026-12-06: the proxy resolves nothing anonymously (see
+    // the module header). Return null before any fetch — the caller
+    // falls straight through to Render /stream. Flip the flag back to
+    // false only with a fresh decision; the whole resolve below is the
+    // re-enable path.
+    return null;
+  }
   if (directUnavailable) return null;
   const cached = getCachedDirectUrl(videoId);
   if (cached) {
@@ -494,6 +547,10 @@ export async function resolveDirectStreamUrl(
  * null, hasVideo: null }` means the proxy never answered (bot-checked
  * or unreachable) — unknown, and the caller falls back to the YouTube
  * embed instead of claiming anything.
+ *
+ * PARKED 2026-12-06: with the proxy out of the playback chain this
+ * always returns the all-null "unknown" answer, so the web player
+ * falls back to the embed — exactly the transport that plays today.
  */
 export async function resolveDirectVideoUrl(
   videoId: string,
