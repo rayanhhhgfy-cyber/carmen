@@ -121,6 +121,9 @@ final class Player {
     private var lyricTask: Task<Void, Never>?
     private var relatedTask: Task<Void, Never>?
     private var motionTask: Task<Void, Never>?
+    /// In-flight direct InnerTube resolve for the current track — a newer
+    /// start (or stop) supersedes it.
+    private var directResolveTask: Task<Void, Never>?
     private var lastActivityPush: Date = .distantPast
     private var lastResumeSave: Date = .distantPast
     private var lastNowPlayingSync: Date = .distantPast
@@ -411,6 +414,7 @@ final class Player {
         lyricTask?.cancel()
         relatedTask?.cancel()
         motionTask?.cancel()
+        directResolveTask?.cancel()
         engine.pause()
         engine.replaceCurrentItem(with: nil)
         isPlaying = false
@@ -517,21 +521,48 @@ final class Player {
             self.pushLiveActivity(force: true)
         }
 
-        // Source chain: downloaded file → `carmen-cache://` (disk cache) →
-        // failure. A saved song never touches the network again.
-        let item: AVPlayerItem
+        // Source chain: downloaded file → direct InnerTube URL (resolved on
+        // the device, Spotless-style) → server `carmen-cache://` (disk
+        // cache) → failure. A saved song never touches the network again.
         if let local = DownloadsStore.shared.audioURL(videoId: track.videoId) {
-            item = AVPlayerItem(url: local)
-        } else if let url = api.cachedStreamURL(videoId: track.videoId) {
-            let asset = AVURLAsset(url: url)
-            // The delegate must be attached before the asset is ever used.
-            asset.resourceLoader.setDelegate(streamLoader, queue: streamLoaderQueue)
-            item = AVPlayerItem(asset: asset)
-        } else {
-            handleStreamFailure(for: track, detail: "missing stream url")
+            startItem(AVPlayerItem(url: local), for: track)
             return
         }
 
+        // The direct resolve is a network round trip, so it runs async while
+        // the buffering spinner is already up. The outgoing track is paused
+        // now so it does not keep playing under the new one, and a newer
+        // start supersedes a resolve still in flight.
+        engine.pause()
+        directResolveTask?.cancel()
+        directResolveTask = Task { [weak self] in
+            guard let self else { return }
+            let remote: URL?
+            if let direct = await InnerTubeClient.shared.resolveDirectURL(videoId: track.videoId) {
+                remote = API.cachedURL(forRemote: direct)
+            } else {
+                // Direct resolution failed — fall back to the existing server
+                // stream path unchanged.
+                DebugLog.log(
+                    "player", "direct resolve failed for \(track.videoId), using server stream"
+                )
+                remote = self.api.cachedStreamURL(videoId: track.videoId)
+            }
+            if Task.isCancelled { return }
+            guard self.current?.videoId == track.videoId else { return }
+            guard let url = remote else {
+                self.handleStreamFailure(for: track, detail: "missing stream url")
+                return
+            }
+            let asset = AVURLAsset(url: url)
+            // The delegate must be attached before the asset is ever used.
+            asset.resourceLoader.setDelegate(self.streamLoader, queue: self.streamLoaderQueue)
+            self.startItem(AVPlayerItem(asset: asset), for: track)
+        }
+    }
+
+    /// Wire observers onto a built item and hand it to the engine.
+    private func startItem(_ item: AVPlayerItem, for track: Track) {
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
             guard observed.status == .failed else { return }

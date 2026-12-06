@@ -12,19 +12,22 @@
  * Labels are friendly names, never raw URLs or hostnames: the demo
  * server is the "Relay Server", any other stream host is the user's own
  * configured server ("Carmen Server" — the Render `carmen-api` or a
- * Settings override), and a local file is "Downloaded".
+ * Settings override), a local file is "Downloaded", and a URL resolved
+ * directly from YouTube Music's InnerTube (`services/innertube.ts`) is
+ * "Direct" — no Carmen server served it at all.
  */
 
 import type { AudioSource } from '../offline/source';
 
 /** Every source the indicator can name; `null` (in the context) = idle. */
-export type PlaybackSourceId = 'downloaded' | 'carmen' | 'relay';
+export type PlaybackSourceId = 'downloaded' | 'carmen' | 'relay' | 'direct';
 
 /** The exact words the badge shows for each source. */
 export const PLAYBACK_SOURCE_LABELS: Record<PlaybackSourceId, string> = {
   downloaded: 'Downloaded',
   carmen: 'Carmen Server',
   relay: 'Relay Server',
+  direct: 'Direct',
 };
 
 /** Host of the demo/relay server (see `api.ts`: `streamFallbackUrl`). */
@@ -61,6 +64,8 @@ export function playbackSourceForAudioSource(
     case 'asset':
     case 'blob':
       return 'downloaded';
+    case 'innertube':
+      return 'direct';
     case 'stream':
       return playbackSourceForStreamUrl(source.url);
   }

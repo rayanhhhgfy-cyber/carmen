@@ -1,0 +1,216 @@
+<!doctype html>
+<!--
+  Carmen × Spotless — InnerTube CORS probe (Phase 1, 2026-12-06).
+
+  Purpose: answer ONE question from a REAL browser origin — can this web
+  app call music.youtube.com directly (the serverless path), or does the
+  browser's CORS policy block it? The VM's Chromium cannot answer this
+  (proxy-blocked), so this page is run from the deployed site on a real
+  browser / Rayyan's phone.
+
+  Standalone by design: no app code, no dependencies, no build step. It
+  duplicates the three calls the web client (`src/services/innertube.ts`)
+  makes, so it stays valid even if the app bundle changes. It never plays
+  audio — it only resolves, and it prints every outcome to the page AND
+  to the console, so a tester can read it without devtools.
+
+  Steps, in order:
+    (a) GET https://music.youtube.com/ — scrape visitorData from the page.
+    (b) POST .../youtubei/v1/player with Content-Type: application/json
+        (+ X-YouTube-Client-Name/Version headers) — the preflighted shape.
+    (c) The same POST with Content-Type: text/plain and no custom
+        headers — the simple-request shape, which needs no preflight.
+
+  How to run: open https://carmen-cyan.vercel.app/innertube-probe.html
+  (or the same path on any deployment of this site) in a real browser,
+  wait for the verdict line, and report it back. The video id defaults
+  to Fairuz "Kifak Inta" (RYUsdVmMxxc) — the song that 502s through
+  Render — and can be changed in the box below before pressing Run.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Carmen — InnerTube CORS probe</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 20px; background: #111; color: #eee; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p { color: #aaa; font-size: 14px; line-height: 1.5; }
+  label { font-size: 14px; }
+  input { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid #555; background: #222; color: #eee; width: 16em; }
+  button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 0; background: #e91e63; color: #fff; cursor: pointer; }
+  #verdict { font-size: 18px; font-weight: 700; margin: 16px 0; padding: 12px; border-radius: 8px; background: #222; }
+  #verdict.ok { background: #14532d; }
+  #verdict.blocked { background: #7f1d1d; }
+  #verdict.inconclusive { background: #713f12; }
+  pre { background: #000; border: 1px solid #333; border-radius: 8px; padding: 12px; white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.5; min-height: 200px; }
+</style>
+</head>
+<body>
+<h1>Carmen — InnerTube CORS probe</h1>
+<p>
+  Tests whether this browser (from this site's origin) can call
+  <code>music.youtube.com</code> directly. Results print below and to the
+  console. Nothing is played and nothing is uploaded.
+</p>
+<label>
+  Video id:
+  <input id="videoId" value="RYUsdVmMxxc" spellcheck="false" />
+</label>
+<button id="run">Run probe</button>
+<div id="verdict">Running…</div>
+<pre id="log"></pre>
+<script>
+(function () {
+  var logEl = document.getElementById('log');
+  var verdictEl = document.getElementById('verdict');
+  var videoInput = document.getElementById('videoId');
+  var runButton = document.getElementById('run');
+
+  function log(line) {
+    var stamped = new Date().toISOString().slice(11, 19) + ' ' + line;
+    logEl.textContent += stamped + '\n';
+    console.log('[innertube-probe] ' + line);
+  }
+
+  function setVerdict(kind, text) {
+    verdictEl.className = kind;
+    verdictEl.textContent = text;
+    console.log('[innertube-probe] VERDICT: ' + text);
+  }
+
+  var VISIONOS = {
+    clientName: 'VISIONOS',
+    clientVersion: '0.1',
+    clientId: '101',
+    extra: {
+      osName: 'visionOS',
+      osVersion: '1.3.21O771',
+      deviceMake: 'Apple',
+      deviceModel: 'RealityDevice14,1'
+    }
+  };
+
+  function pickAudio(streamingData) {
+    if (!streamingData) return null;
+    var formats = (streamingData.adaptiveFormats || []).concat(streamingData.formats || []);
+    var audio = formats.filter(function (f) {
+      return typeof f.mimeType === 'string' && f.mimeType.indexOf('audio/') === 0 && typeof f.url === 'string';
+    });
+    if (!audio.length) return null;
+    for (var i = 0; i < audio.length; i++) {
+      if (audio[i].itag === 140) return { url: audio[i].url, itag: 140 };
+    }
+    var best = audio[0], bestBitrate = -1;
+    audio.forEach(function (f) {
+      var b = typeof f.bitrate === 'number' ? f.bitrate : 0;
+      if (b > bestBitrate) { bestBitrate = b; best = f; }
+    });
+    return { url: best.url, itag: best.itag };
+  }
+
+  async function stepVisitorData() {
+    log('(a) GET https://music.youtube.com/ — scraping visitorData…');
+    try {
+      var res = await fetch('https://music.youtube.com/', {
+        headers: { Accept: 'text/html,application/json' },
+        signal: AbortSignal.timeout(10000)
+      });
+      log('    HTTP ' + res.status + ' — response received (CORS allowed the read).');
+      var page = await res.text();
+      log('    Body readable: yes (' + page.length + ' chars).');
+      var m = /"visitorData"\s*:\s*"([^"]+)"/.exec(page);
+      if (m) {
+        log('    visitorData: FOUND (length ' + m[1].length + ' — value not printed).');
+        return m[1];
+      }
+      log('    visitorData: NOT FOUND in the homepage HTML.');
+      return null;
+    } catch (err) {
+      log('    FAILED: ' + err.name + ' — ' + err.message);
+      log('    (A TypeError here means the browser blocked the read: CORS headers missing on the response.)');
+      return null;
+    }
+  }
+
+  async function stepPlayer(videoId, visitorData, contentType) {
+    var label = contentType === 'application/json' ? '(b)' : '(c)';
+    log(label + ' POST https://music.youtube.com/youtubei/v1/player as VISIONOS, Content-Type: ' + contentType + '…');
+    var client = {
+      clientName: VISIONOS.clientName,
+      clientVersion: VISIONOS.clientVersion,
+      hl: 'en',
+      gl: 'US'
+    };
+    if (visitorData) client.visitorData = visitorData;
+    Object.assign(client, VISIONOS.extra);
+    var body = JSON.stringify({ context: { client: client }, videoId: videoId });
+    var headers = { 'Content-Type': contentType };
+    if (contentType === 'application/json') {
+      headers['X-YouTube-Client-Name'] = VISIONOS.clientId;
+      headers['X-YouTube-Client-Version'] = VISIONOS.clientVersion;
+      log('    (This shape triggers a CORS preflight — an OPTIONS request first.)');
+    } else {
+      log('    (Simple request — no preflight, no custom headers.)');
+    }
+    try {
+      var res = await fetch('https://music.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        headers: headers,
+        body: body,
+        signal: AbortSignal.timeout(10000)
+      });
+      log('    HTTP ' + res.status + ' — response received (CORS allowed the read).');
+      var json = await res.json().catch(function () { return null; });
+      if (!json) {
+        log('    Body readable: NO — the response was not JSON.');
+        return { ok: false, direct: false };
+      }
+      log('    Body readable: yes (JSON).');
+      var status = json.playabilityStatus && json.playabilityStatus.status;
+      var reason = json.playabilityStatus && json.playabilityStatus.reason;
+      log('    playabilityStatus: ' + status + (reason ? ' — ' + reason : ''));
+      var picked = pickAudio(json.streamingData);
+      if (picked) {
+        log('    Direct audio URL: YES (itag ' + picked.itag + ', ' + picked.url.slice(0, 60) + '…).');
+        return { ok: status === 'OK', direct: true };
+      }
+      log('    Direct audio URL: NO (no playable audio format with a plain url).');
+      return { ok: status === 'OK', direct: false };
+    } catch (err) {
+      log('    FAILED: ' + err.name + ' — ' + err.message);
+      log('    (A TypeError here means the preflight was refused or the response lacked CORS headers.)');
+      return { ok: false, direct: false, transportFailed: true };
+    }
+  }
+
+  async function run() {
+    logEl.textContent = '';
+    verdictEl.className = '';
+    verdictEl.textContent = 'Running…';
+    var videoId = (videoInput.value || '').trim() || 'RYUsdVmMxxc';
+    log('Origin: ' + location.origin);
+    log('Video: ' + videoId);
+    log('');
+    var visitorData = await stepVisitorData();
+    log('');
+    var b = await stepPlayer(videoId, visitorData, 'application/json');
+    log('');
+    var c = await stepPlayer(videoId, visitorData, 'text/plain');
+    log('');
+    if ((b.ok && b.direct) || (c.ok && c.direct)) {
+      setVerdict('ok', 'CORS ALLOWS direct InnerTube — the web app can go serverless (direct URL resolved).');
+    } else if (b.transportFailed && c.transportFailed) {
+      setVerdict('blocked', 'CORS BLOCKS direct InnerTube from this origin — the web app must keep using /stream (or a same-origin proxy).');
+    } else {
+      setVerdict('inconclusive', 'INCONCLUSIVE — the calls answered but no direct URL came back. See the steps above (bot-check? ciphered-only formats?).');
+    }
+    log('Done. Copy this log (or a screenshot) back to the coordinator.');
+  }
+
+  runButton.addEventListener('click', run);
+  run();
+})();
+</script>
+</body>
+</html>

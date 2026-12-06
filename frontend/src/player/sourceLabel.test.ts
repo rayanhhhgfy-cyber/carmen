@@ -64,15 +64,29 @@ describe('playbackSourceForAudioSource', () => {
     expect(playbackSourceForAudioSource(null)).toBeNull();
   });
 
+  it('maps a direct InnerTube URL to "direct"', () => {
+    expect(
+      playbackSourceForAudioSource({
+        url: 'https://rr1---sn.googlevideo.com/videoplayback?expire=1',
+        kind: 'innertube',
+      }),
+    ).toBe('direct');
+  });
+
   it('walks the full fallback chain in order', () => {
-    // Primary server → retry on the same server → other server
+    // Direct → primary server → retry on the same server → other server
     // (see PlayerContext).
     const chain: AudioSource[] = [
+      {
+        url: 'https://rr1---sn.googlevideo.com/videoplayback?expire=1',
+        kind: 'innertube',
+      },
       CARMEN_STREAM,
       { ...CARMEN_STREAM },
       RELAY_STREAM,
     ];
     expect(chain.map(playbackSourceForAudioSource)).toEqual([
+      'direct',
       'carmen',
       'carmen',
       'relay',
@@ -82,7 +96,7 @@ describe('playbackSourceForAudioSource', () => {
 
 describe('PLAYBACK_SOURCE_LABELS', () => {
   it('gives every source a short, non-empty label', () => {
-    const ids: PlaybackSourceId[] = ['downloaded', 'carmen', 'relay'];
+    const ids: PlaybackSourceId[] = ['downloaded', 'carmen', 'relay', 'direct'];
     for (const id of ids) {
       expect(PLAYBACK_SOURCE_LABELS[id]).toBeTruthy();
     }
@@ -90,6 +104,7 @@ describe('PLAYBACK_SOURCE_LABELS', () => {
       downloaded: 'Downloaded',
       carmen: 'Carmen Server',
       relay: 'Relay Server',
+      direct: 'Direct',
     });
   });
 });

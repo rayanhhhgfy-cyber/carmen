@@ -198,6 +198,14 @@ struct API: Sendable {
     /// rewrites the scheme back to https when it actually fetches.
     func cachedStreamURL(videoId: String) -> URL? {
         guard let remote = streamURL(videoId: videoId) else { return nil }
+        return Self.cachedURL(forRemote: remote)
+    }
+
+    /// Wrap any remote https URL as a `carmen-cache://` URL so AVPlayer
+    /// routes it through the local disk cache (`StreamResourceLoader`) —
+    /// this is how a direct InnerTube URL feeds the same byte-range
+    /// machinery as the server /stream URL.
+    static func cachedURL(forRemote remote: URL) -> URL? {
         var components = URLComponents(url: remote, resolvingAgainstBaseURL: false)
         components?.scheme = StreamResourceLoader.scheme
         return components?.url

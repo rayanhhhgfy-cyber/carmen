@@ -47,9 +47,34 @@ import { cachedStreamSource, fillStreamCache } from '../utils/streamCache';
 import { normalizeList, normalizeTrack } from '../utils/track';
 import { usePlaybackPersistence } from './persistence';
 import { useMediaSession } from '../services/mediaSession';
+import { getCachedDirectUrl, resolveDirectStreamUrl } from '../services/innertube';
 import { playbackSourceForAudioSource, type PlaybackSourceId } from './sourceLabel';
 import { STALL_WATCHDOG_MS, isStalledLoad } from './stallWatchdog';
 import { useAdaptiveAccent } from '../theme/adaptiveAccent';
+
+/**
+ * The best REMOTE source for a song, synchronously: a fresh direct
+ * InnerTube URL resolved earlier this session (by the next-track
+ * preload, or a previous play) wins over the Render relay — it is the
+ * first remote source in the ladder. When nothing is cached, the
+ * Render `/stream` URL is the source, exactly as before; the load
+ * effect below then tries the direct resolve in the background and
+ * swaps to it when it wins before playback starts.
+ *
+ * Local sources (downloaded asset / Tauri stream cache) always sit
+ * above this — callers check those first, so this only ever decides
+ * between the two network legs.
+ */
+function remoteSourceFor(videoId: string): AudioSource {
+  const direct = getCachedDirectUrl(videoId);
+  if (direct) return { url: direct.url, kind: 'innertube' };
+  return { url: streamUrl(videoId), kind: 'stream' };
+}
+
+/** Whether a source is a live network stream (Render relay or direct InnerTube). */
+function isRemoteSource(source: AudioSource): boolean {
+  return source.kind === 'stream' || source.kind === 'innertube';
+}
 
 /**
  * Playback engine: one <audio> element, a queue, shuffle/repeat, the
@@ -579,9 +604,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (!videoId || !audio) return;
     setError(null);
     const source =
-      localAssetSource(videoId) ??
-      cachedStreamSource(videoId) ??
-      { url: streamUrl(videoId), kind: 'stream' as const };
+      localAssetSource(videoId) ?? cachedStreamSource(videoId) ?? remoteSourceFor(videoId);
     if (source.kind === 'stream') void fillStreamCache(videoId);
     sourceRef.current = source;
     setPlaybackSource(playbackSourceForAudioSource(source));
@@ -590,7 +613,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     audio.load();
     const attempt = audio.play();
     if (attempt) attempt.catch(() => setBuffering(false));
-    if (source.kind === 'stream') armWatchdog(source);
+    if (isRemoteSource(source)) armWatchdog(source);
   }, [current?.videoId, armWatchdog]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const playTrack = useCallback(
@@ -648,7 +671,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const primed =
           localAssetSource(track.videoId) ??
           cachedStreamSource(track.videoId) ??
-          { url: streamUrl(track.videoId), kind: 'stream' as const };
+          remoteSourceFor(track.videoId);
         sourceRef.current = primed;
         tapPrimeRef.current = { videoId: track.videoId, url: primed.url };
         setPlaybackSource(playbackSourceForAudioSource(primed));
@@ -667,7 +690,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             }
           });
         }
-        if (primed.kind === 'stream') armWatchdog(primed);
+        if (isRemoteSource(primed)) armWatchdog(primed);
       }
       if (options.openSheet) setSheetOpen(true);
     },
@@ -803,9 +826,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (localAssetSource(track.videoId) ?? cachedStreamSource(track.videoId)) return;
     const element = new Audio();
     element.preload = 'auto';
-    element.src = streamUrl(track.videoId);
-    element.load();
     preloadRef.current = { videoId: track.videoId, element };
+    // Resolve the direct InnerTube URL first: when it wins, the preload
+    // warms the exact URL the player will prime with (see
+    // `remoteSourceFor` — the resolve also fills the URL cache), so the
+    // next song starts on the direct leg instead of the Render relay.
+    // A failed resolve just preloads the relay stream, as today.
+    void resolveDirectStreamUrl(track.videoId).then((direct) => {
+      const current = preloadRef.current;
+      if (!current || current.videoId !== track.videoId || current.element !== element) return;
+      element.src = direct?.url ?? streamUrl(track.videoId);
+      element.load();
+    });
   }, [buildNext, repeat]);
 
   const previous = useCallback(() => {
@@ -870,10 +902,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     const load = async () => {
       // Offline first, same chain as the WebView: the asset protocol where
-      // one exists, the IndexedDB blob where it doesn't (browser / iOS), the
-      // live stream only when the song is not on the device at all. Between
-      // the download and the network sits the stream cache (Tauri only): a
-      // copy parked in `<app data>/.cache` by an earlier play.
+      // one exists, the IndexedDB blob where it doesn't (browser / iOS),
+      // the live stream only when the song is not on the device at all.
+      // The live stream itself is direct InnerTube first (a URL resolved
+      // earlier this session) and the Render relay second — see
+      // `remoteSourceFor` and the background swap below.
       //
       // The live stream starts SYNCHRONOUSLY (no await before play()): the
       // IndexedDB blob lookup is async, and awaiting it first lets the
@@ -883,11 +916,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // has not started yet, the element swaps to it.
       let local = localAssetSource(current.videoId);
       if (!local) local = cachedStreamSource(current.videoId);
-      const streamSource: AudioSource = {
-        url: streamUrl(current.videoId),
-        kind: 'stream',
-      };
-      const source: AudioSource = local ?? streamSource;
+      // Remote leg: a cached direct URL first, the Render relay otherwise
+      // (see `remoteSourceFor`). The direct resolve itself runs below, in
+      // the background, when the relay was picked.
+      const source: AudioSource = local ?? remoteSourceFor(current.videoId);
       if (cancelled) return;
       sourceRef.current = source;
       setPlaybackSource(playbackSourceForAudioSource(source));
@@ -927,7 +959,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             }
           });
         }
-        if (source.kind === 'stream') armWatchdog(source);
+        if (isRemoteSource(source)) armWatchdog(source);
       }
       // Background blob check: only swap to the downloaded copy when the
       // stream has not started yet (still at 0 and not playing), so a
@@ -954,6 +986,33 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           }
         } catch {
           /* stream keeps playing — the blob was only an offline bonus */
+        }
+      }
+      // Background direct-InnerTube swap: when the relay was picked above
+      // (no cached direct URL yet), resolve one now and swap to it — same
+      // guard as the blob swap, so a playing stream is never interrupted
+      // and a tap-prime is never aborted by a play() outside the gesture.
+      // A failed resolve (CORS-blocked browser, bot-checked video) leaves
+      // the relay stream playing, exactly as today; the resolve latches
+      // "direct unavailable" for the session after a transport-level
+      // failure, so later songs skip straight to the relay.
+      if (source.kind === 'stream' && !primedByTap) {
+        const direct = await resolveDirectStreamUrl(current.videoId);
+        if (
+          direct &&
+          !cancelled &&
+          sourceRef.current === source &&
+          audio.paused &&
+          audio.currentTime === 0
+        ) {
+          const directSource: AudioSource = { url: direct.url, kind: 'innertube' };
+          sourceRef.current = directSource;
+          setPlaybackSource(playbackSourceForAudioSource(directSource));
+          audio.src = direct.url;
+          audio.load();
+          const directAttempt = audio.play();
+          if (directAttempt) directAttempt.catch(() => setBuffering(false));
+          armWatchdog(directSource);
         }
       }
     };
@@ -1218,6 +1277,30 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     // Only asset/blob fall back to the stream here.
     if (source.kind === 'asset' || source.kind === 'blob') {
+      try {
+        const url = streamUrl(videoId);
+        if (audio) {
+          const streamSource: AudioSource = { url, kind: 'stream' };
+          sourceRef.current = streamSource;
+          setPlaybackSource(playbackSourceForAudioSource(streamSource));
+          setBuffering(true);
+          audio.src = url;
+          audio.load();
+          const attempt = audio.play();
+          if (attempt) attempt.catch(() => setBuffering(false));
+          armWatchdog(streamSource);
+          return;
+        }
+      } catch {
+        /* fall through to the error below */
+      }
+    }
+
+    // A direct InnerTube URL failed (CDN 403, expired URL): fall back to
+    // the Render relay, which resolves the same song server-side. The
+    // 'stream' branch below then owns the retry + other-server fallback,
+    // so a dead direct URL walks the same chain as a dead relay stream.
+    if (source.kind === 'innertube') {
       try {
         const url = streamUrl(videoId);
         if (audio) {
