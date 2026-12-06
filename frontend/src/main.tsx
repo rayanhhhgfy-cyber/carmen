@@ -149,7 +149,32 @@ async function bootstrap(): Promise<void> {
     // later (e.g. in Settings) would miss an event that already fired.
     initPwaInstall();
     void import('virtual:pwa-register')
-      .then((m) => m.registerSW({ immediate: true }))
+      .then((m) =>
+        m.registerSW({
+          immediate: true,
+          // A deploy is only picked up when the worker checks for one —
+          // registration and navigation. A tab left open (or resumed
+          // later) can keep running the old precached bundle for hours
+          // while new features sit deployed but invisible: the Phase 7
+          // Romanized toggle and Phase 8 library folders shipped exactly
+          // this way, present in the live bundle but absent from a stale
+          // tab. Re-check whenever the tab comes back to the foreground
+          // and every 15 minutes while it stays open; once an update is
+          // found, autoUpdate activates it and the page reloads to the
+          // new version as before. Failure-proof: a failed check is
+          // ignored and retried on the next trigger.
+          onRegisteredSW(_swScriptUrl, registration) {
+            if (!registration) return;
+            const checkForUpdate = (): void => {
+              void registration.update().catch(() => {});
+            };
+            document.addEventListener('visibilitychange', () => {
+              if (!document.hidden) checkForUpdate();
+            });
+            window.setInterval(checkForUpdate, 15 * 60 * 1000);
+          },
+        }),
+      )
       .catch(() => {});
   }
 
