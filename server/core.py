@@ -1712,7 +1712,10 @@ def _fetch_visitor_data() -> str:
         if match:
             return match.group(1)
     except Exception as exc:  # noqa: BLE001
-        log.debug("InnerTube visitorData homepage fetch failed: %s", exc)
+        # Warning, not debug: on Render the tier is otherwise silent, and a
+        # failing homepage fetch is the first thing to check when a song
+        # stops resolving (the search fallback below still runs).
+        log.warning("InnerTube visitorData homepage fetch failed: %s", exc)
     # Fallback: a search response embeds visitorData in its JSON.
     body = json.dumps(
         {
@@ -1839,7 +1842,7 @@ def resolve_stream_url_innertube(video_id: str, skip: set | None = None) -> Stre
                 resp = _innertube_player(video_id, client, visitor_data)
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
-                log.debug(
+                log.warning(
                     "InnerTube /player failed for %s via %s: %s",
                     video_id,
                     client["name"],
@@ -1850,7 +1853,7 @@ def resolve_stream_url_innertube(video_id: str, skip: set | None = None) -> Stre
             if status != "OK":
                 reason = (resp.get("playabilityStatus") or {}).get("reason") or status
                 last_error = ValueError(f"InnerTube {client['name']}: {reason}")
-                log.debug(
+                log.warning(
                     "InnerTube /player not playable for %s via %s: %s",
                     video_id,
                     client["name"],
@@ -1861,6 +1864,11 @@ def resolve_stream_url_innertube(video_id: str, skip: set | None = None) -> Stre
             if picked is None:
                 last_error = ValueError(
                     f"InnerTube {client['name']}: no direct audio format"
+                )
+                log.warning(
+                    "InnerTube %s answered OK for %s but has no direct audio format",
+                    client["name"],
+                    video_id,
                 )
                 continue
             url, itag = picked
@@ -1890,7 +1898,7 @@ def resolve_stream_url_innertube(video_id: str, skip: set | None = None) -> Stre
             break
         # Every client failed on the first pass: the visitorData may be
         # stale — refresh it once and retry the clients.
-        log.debug("InnerTube: all clients failed for %s, refreshing visitorData", video_id)
+        log.warning("InnerTube: all clients failed for %s, refreshing visitorData", video_id)
     raise last_error or ValueError(
         f"InnerTube could not resolve a stream URL for {video_id}"
     )
