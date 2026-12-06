@@ -95,6 +95,14 @@ export const MIGRATIONS: Migration[] = [
       CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `,
   },
+  {
+    version: 2,
+    name: 'playback shuffle mode + radio seed',
+    sql: `
+      ALTER TABLE playback_state ADD COLUMN shuffle_mode TEXT NOT NULL DEFAULT 'off';
+      ALTER TABLE playback_state ADD COLUMN radio_seed_json TEXT;
+    `,
+  },
 ];
 
 /**

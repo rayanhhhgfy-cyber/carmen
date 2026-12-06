@@ -12,7 +12,7 @@
 import { useEffect, useRef } from 'react';
 
 import { savePlayback } from '../db/repos/playback';
-import type { PlaybackSnapshot, RepeatMode, Track } from '../types/models';
+import type { PlaybackSnapshot, RadioStation, RepeatMode, ShuffleMode, Track } from '../types/models';
 
 const STRUCTURAL_DEBOUNCE_MS = 2_000;
 const POSITION_INTERVAL_MS = 5_000;
@@ -25,6 +25,10 @@ interface PersistenceInput {
   queue: Track[];
   history: Track[];
   shuffle: boolean;
+  /** Phase 6: the three-state mode (persisted alongside the boolean). */
+  shuffleMode: ShuffleMode;
+  /** Phase 6: the running radio station, if any (only its seed persists). */
+  radio: RadioStation | null;
   repeat: RepeatMode;
   isPlaying: boolean;
   positionRef: React.MutableRefObject<number>;
@@ -41,13 +45,15 @@ export function usePlaybackPersistence({
   queue,
   history,
   shuffle,
+  shuffleMode,
+  radio,
   repeat,
   isPlaying,
   positionRef,
 }: PersistenceInput): Persistence {
-  const latest = useRef({ current, queue, history, shuffle, repeat, ready });
+  const latest = useRef({ current, queue, history, shuffle, shuffleMode, radio, repeat, ready });
   useEffect(() => {
-    latest.current = { current, queue, history, shuffle, repeat, ready };
+    latest.current = { current, queue, history, shuffle, shuffleMode, radio, repeat, ready };
   });
 
   const write = useRef<() => Promise<void>>(async () => {});
@@ -72,6 +78,8 @@ export function usePlaybackPersistence({
         currentVideoId: state.current?.videoId ?? null,
         positionMs,
         shuffle: state.shuffle,
+        shuffleMode: state.shuffleMode,
+        radioSeed: state.radio?.seed ?? null,
         repeat: state.repeat,
         updatedAt: Date.now(),
       };
@@ -92,7 +100,7 @@ export function usePlaybackPersistence({
       void write.current();
     }, STRUCTURAL_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [ready, current?.videoId, queue, history, shuffle, repeat]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ready, current?.videoId, queue, history, shuffle, shuffleMode, radio?.seed.videoId, repeat]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Position clock while playing.
   useEffect(() => {

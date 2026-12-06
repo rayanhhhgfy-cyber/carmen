@@ -1,7 +1,7 @@
 import { Button } from './ui';
 import TrackRow from './TrackRow';
 import { EmptyState } from './TrackList';
-import { GripIcon } from './NPQueue';
+import { GripIcon, RadioBanner, shuffleButtonLabel } from './NPQueue';
 import { useDragReorder } from '../hooks/useDragReorder';
 import { usePlayer } from '../player/PlayerContext';
 import { ShuffleIcon, TrashIcon } from './icons';
@@ -19,6 +19,7 @@ export default function QueueTab() {
 
   return (
     <div className="h-full overflow-y-auto overflow-x-hidden px-1 py-1">
+      <RadioBanner />
       <div className="mb-2 flex flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1 px-1">
         <p className="m-0 text-sm font-medium text-muted">
           {player.queue.length
@@ -33,13 +34,14 @@ export default function QueueTab() {
           <Button
             startIcon={<ShuffleIcon fontSize="small" />}
             onClick={player.toggleShuffle}
+            aria-label={`Shuffle: ${player.shuffleMode === 'smart' ? 'Smart shuffle' : player.shuffleMode === 'shuffle' ? 'On' : 'Off'}`}
             className="font-ui"
             style={{
               ...SMALL_BUTTON,
               ...(player.shuffle ? null : { color: 'inherit' }),
             }}
           >
-            Shuffle
+            {shuffleButtonLabel(player.shuffleMode)}
           </Button>
           <Button
             startIcon={<TrashIcon fontSize="small" />}

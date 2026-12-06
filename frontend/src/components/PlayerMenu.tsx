@@ -5,6 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import { useDownloads } from '../hooks';
 import AddToPlaylistDialog from '../pages/library/AddToPlaylistDialog';
 import { usePlayer, useSleepTimer } from '../player/PlayerContext';
+import { isPodcastTrack } from '../services/podcasts/playback';
 import type { Track, TrackMeta } from '../types/models';
 import { notify } from '../utils/downloadsStore';
 import { shareTrack } from '../utils/share';
@@ -18,6 +19,7 @@ import {
   LyricsIcon,
   MoreVertIcon,
   PlaylistAddIcon,
+  RadioIcon,
   ShareIcon,
   UserIcon,
 } from './icons';
@@ -189,6 +191,21 @@ export default function PlayerMenu({ track, meta }: PlayerMenuProps) {
           </ListItemIcon>
           Add to playlist
         </MenuItem>
+        {/* Phase 6 — an endless station from the song playing now.
+            Music only: episodes have no related-songs station. */}
+        {!isPodcastTrack(track) && (
+          <MenuItem
+            onClick={() => {
+              close();
+              player.startRadio(track);
+            }}
+          >
+            <ListItemIcon>
+              <RadioIcon fontSize="small" />
+            </ListItemIcon>
+            Start radio
+          </MenuItem>
+        )}
         {/* Sleep timer: a real countdown, not a stub. Picking an option
             starts (or replaces) the timer — changing mid-countdown resets
             it from now, and Off cancels it and restores the volume if a

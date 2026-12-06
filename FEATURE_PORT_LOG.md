@@ -751,3 +751,124 @@ agent's step.
   elsewhere), pull-to-refresh feel, and the sleep-pill-over-eyebrow
   cosmetic note above all deserve a 30-second eyeball on his phone.
 - No push, no deploy — delivery is the main agent's step.
+
+## Phase 6 — Radio + smart shuffle (2026-12-06)
+
+Spotless reference: `crates/core/src/smart/shuffle.rs` (LMS `balancedShuffle` /
+Spotify-2014 artist spread + 10-candidate fewer-repeats pass),
+`crates/core/src/smart/smartshuffle.rs` (third shuffle state, suggestions
+after every 3rd song), `crates/core/src/autoplay.rs` (radio = the radios of
+the last songs fused by reciprocal rank, never what was heard in the last
+hour, at most two in a row by one artist). Ported as pure functions, not
+copied code — and NOT Spotless's Smart Shuffle suggestion-injection (no
+suggested rows mixed into the queue, no "don't suggest" signal): Carmen's
+smart shuffle is the spread + weighting only, which keeps the queue exactly
+the user's own songs.
+
+### What landed
+
+**Radio — an endless station seeded from any song (both apps).**
+- `startRadio(seed)` on any song: player menu, any track row menu
+  (search / library / queue), iOS track context menu ("Play Radio").
+  The seed plays now, the queue is replaced by the station, and each
+  track's related songs seed the next pick (`pickRadioNext` — no repeats
+  in the session, no back-to-back artist, favorites/recent plays weighed
+  up), so the station chains onward until the user stops it or picks
+  another song by hand. It reuses the existing playback paths (web
+  `/stream`, iOS direct InnerTube) and the existing related-songs fetch —
+  no new transport, no re-route.
+- The station is labelled honestly wherever the queue shows: a "Radio —
+  based on <seed title> · <artist>" banner with a Stop button in the
+  player queue panel and the Queue tab (web), and in the iOS queue list.
+  The seed persists across relaunch (web: `playback_state.radio_seed_json`,
+  migration v2; iOS: `carmen.player.radioSeed` in UserDefaults) and the
+  station resumes with it.
+- A station never replays history to fill a gap: when its related list is
+  empty (fetch failed) it honestly ends instead of looping old songs.
+  Music only — podcast episodes and audiobook chapters have no related
+  list, so "Start radio" is hidden for them (web) and a no-op guard
+  (iOS); a manual play, a playlist play, or Stop ends the station.
+- iOS: the old finite `/watch?radio=true` list (`playStation`) is gone —
+  a station must not run dry. The iOS queue already chained related songs
+  at its end (`continueWithRelated`); radio makes that chaining explicit,
+  labelled, and stoppable, and skips the repeat-all fallback while a
+  station runs.
+
+**Smart shuffle — the third shuffle state (both apps).**
+- The button cycles off → shuffle (plain Fisher-Yates, as before) →
+  smart shuffle → off. Web: transport button (dot badge on smart) +
+  queue buttons labelled Shuffle / Shuffle on / Smart shuffle; iOS:
+  transport button (sparkle badge on smart) + queue header button
+  showing the mode label.
+- Smart order: Spotless's balanced spread by primary artist (sub-spread
+  by album), 10 candidates, lowest penalty wins (same-artist neighbours
+  +10, recently played in the first third +5, weight in the first half −1
+  per unit). Smart advance picks weighted from the pending queue
+  (favorites +2, top-10 recent +1, any recent +0.5 — from the on-device
+  favorites set + recents feed only; no invented history; an empty
+  library weighs 1 everywhere, i.e. the unweighted spread).
+- Turning shuffle off restores the plain order: the queue order is
+  snapshotted when shuffle is enabled (web: `preShuffleOrderRef`, restored
+  by `restorePlainOrder`; manual reorders while shuffled update the
+  snapshot, tracks added while shuffled land at the end). iOS never
+  reorders the queue on shuffle (it picks the next index), so its plain
+  order was never lost. Add/remove/reorder keep working under both modes.
+- Mode persists (web: `playback_state.shuffle_mode`, migration v2, with
+  the old boolean as the fallback for pre-v2 rows; iOS:
+  `carmen.player.shuffleMode`, migrating the old boolean to `normal`).
+  `player.shuffle` stays as the on/off mirror, so the existing
+  "Shuffle" play buttons on artist / collection / favorites / playlist /
+  songs pages need no change.
+
+### Files
+- Web (new): `frontend/src/player/smartShuffle.ts`,
+  `frontend/src/player/smartShuffle.test.ts` (17 tests).
+- Web (edited): `frontend/src/player/PlayerContext.tsx` (mode + radio
+  state, `buildNext`, `startRadio`/`stopRadio`, persistence wiring),
+  `frontend/src/player/persistence.ts`, `frontend/src/db/repos/playback.ts`,
+  `frontend/src/db/migrations.ts` (v2), `frontend/src/types/models.ts`
+  (`ShuffleMode`, `RadioStation`, snapshot fields),
+  `frontend/src/components/icons.tsx` (`RadioIcon`),
+  `frontend/src/components/NPControls.tsx`, `NPQueue.tsx` (`RadioBanner`,
+  `shuffleButtonLabel`), `QueueTab.tsx`, `TrackRow.tsx`, `PlayerMenu.tsx`.
+- iOS (new): `ios/Carmen/State/SmartShuffle.swift` (Swift port of the same
+  rules: `ShuffleMode`, balanced spread, weighted pick, plain-order restore).
+- iOS (edited): `ios/Carmen/State/Player.swift` (`shuffleMode`,
+  `radioSeed`, `startRadio`/`stopRadio`, `smartNextIndex`, `advance`,
+  `parkAtEnd`; `playStation` removed), `ios/Carmen/Views/Components.swift`
+  (menu now starts the endless station), `NowPlayingView.swift`
+  (cycling transport button + smart badge), `QueueView.swift` (radio
+  banner + cycling header button).
+- `server/` untouched.
+
+### Verification (2026-12-06, this build)
+- Web typecheck: PASS, 0 errors. Vitest: **454/454 passed, 32 files** —
+  baseline 437 + 17 new (`smartShuffle.test.ts`: mode cycle, artist
+  spread with no same-artist neighbours over 20 seeds, favorites
+  drifting to the front, weighted draw favouring favorites, no-repeat /
+  artist-spacing / fallback rules for the next pick, 20-step chained
+  radio simulation with no repeats, plain-order restore).
+  Production build: PASS.
+- iOS: `swift-format lint` exit 0 on all five touched Swift files. The
+  repo has no `.swift-format` config and the house style is 4-space, so
+  the default formatter flags the whole repo (Indentation + pre-existing
+  LineLength, including HEAD: 12–29 non-indent warnings per file) — those
+  stand. Every warning on a line this phase wrote or edited was fixed
+  (block doc comments → `///`, long lines broken up or extracted to
+  helpers); the new `SmartShuffle.swift` carries zero non-indentation
+  warnings. No Xcode on this VM — compile proof is the CI `ios-check` job.
+- Live related-chaining check (no browser): seed Fairuz "Nassam Alayna
+  El Hawa" (`q4Rz_DnoA-M`) → `GET /browsing/related` 200, 25 tracks in
+  3.3s; first related "Ya Ana Ya Ana" (`hP_YLQONayg`) → 200, 25 fresh
+  tracks in 2.0s (seed reappears in hop 2 — the radio's played-set
+  filter excludes it). The station's data path resolves real tracks
+  end-to-end through the existing endpoints.
+
+### Honest remainders (need Rayyan's phone / a real browser)
+- Live playback proof on his phone is not claimed: start a radio from a
+  song, let it run past 2–3 tracks, confirm no repeats and no
+  back-to-back artist, stop it from the banner, and confirm the queue
+  then ends as usual. Same for smart shuffle on a real playlist.
+- iOS compile proof is the CI `ios-check` job (no Xcode here).
+- The web radio banner and the smart-shuffle dot/badge have not been
+  eyeballed on a small screen yet.

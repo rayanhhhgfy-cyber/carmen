@@ -364,7 +364,7 @@ struct TrackRow: View {
                 systemImage: library.isFavorite(track.videoId) ? "heart.slash" : "heart")
         }
         Button {
-            player.playStation(seed: track)
+            player.startRadio(seed: track)
         } label: {
             Label("Play Radio", systemImage: "dot.radiowaves.left.and.right")
         }

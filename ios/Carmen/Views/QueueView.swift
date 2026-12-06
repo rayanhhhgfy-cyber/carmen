@@ -36,8 +36,54 @@ struct QueuePanel: View {
         }
     }
 
+    /// Tint of the shuffle button: the accent while any shuffle mode is
+    /// on, secondary while it is off.
+    private var shuffleTint: Color {
+        player.shuffleMode == .off ? .secondary : Color.carmen
+    }
+
+    /// "Based on <title> — <artist>" for the radio banner ("" with no station).
+    private var radioSubtitle: String {
+        guard let seed = player.radioSeed else { return "" }
+        return "Based on \(seed.title) — \(seed.artistLine)"
+    }
+
+    /// Phase 6 — the running radio station, named by its seed, with the
+    /// stop that ends it.
+    @ViewBuilder private var radioBanner: some View {
+        if player.radioSeed != nil {
+            Section {
+                HStack(spacing: 8) {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .foregroundStyle(Color.carmen)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Radio")
+                            .font(.subheadline.weight(.semibold))
+                        Text(radioSubtitle)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button("Stop") {
+                        player.stopRadio()
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.carmen)
+                    .accessibilityLabel("Stop radio")
+                }
+            }
+        }
+    }
+
     private var queueList: some View {
         List {
+            // Phase 6 — the running radio station, named by its seed, with
+            // the stop that ends it. The queue below it is the station's
+            // upcoming tracks, appended as the station chains onward.
+            radioBanner
+
             if let current = player.current {
                 Section("Playing Now") {
                     QueueRow(track: current, isPlaying: player.isPlaying, isCurrent: true)
@@ -74,12 +120,20 @@ struct QueuePanel: View {
                         .textCase(nil)
                     Spacer()
                     Button {
-                        player.shuffle.toggle()
+                        player.cycleShuffleMode()
                     } label: {
-                        Image(systemName: "shuffle")
-                            .foregroundStyle(player.shuffle ? Color.carmen : Color.secondary)
+                        HStack(spacing: 4) {
+                            Image(systemName: "shuffle")
+                            Text(player.shuffleMode.label)
+                            if player.shuffleMode == .smart {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 8, weight: .bold))
+                            }
+                        }
+                        .foregroundStyle(shuffleTint)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Shuffle: \(player.shuffleMode.label)")
                     Button("Clear") {
                         player.clearUpcoming()
                     }

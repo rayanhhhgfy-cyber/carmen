@@ -9,7 +9,7 @@ import { cn } from '../utils/cn';
 import { useFlag } from '../db/flags';
 import Artwork from './Artwork';
 import MarqueeText from './MarqueeText';
-import { CloseIcon, DownloadIcon, ExplicitIcon, HeartFilledIcon, ShuffleIcon, TrashIcon } from './icons';
+import { CloseIcon, DownloadIcon, ExplicitIcon, HeartFilledIcon, RadioIcon, ShuffleIcon, TrashIcon } from './icons';
 
 /** Six-dot grip — no grip glyph exists in the icon set, so it is drawn
  *  inline in the set's own idiom (24px grid, `currentColor` fill). */
@@ -24,6 +24,43 @@ export function GripIcon() {
       <circle cx="15" cy="18" r="1.6" />
     </svg>
   );
+}
+
+/**
+ * Phase 6 — the running radio station, shown at the top of the queue so
+ * the station is never a mystery: the seed song it was started from,
+ * and the stop that ends it. Shared with `QueueTab` (the Queue page).
+ */
+export function RadioBanner() {
+  const player = usePlayer();
+  if (!player.radio) return null;
+  const seed = player.radio.seed;
+  return (
+    <div
+      role="status"
+      className="mb-2 flex items-center gap-2 rounded-[20px] bg-accent-fg/10 px-3 py-2"
+    >
+      <RadioIcon fontSize="small" className="shrink-0 !text-accent-fg" />
+      <p className="m-0 min-w-0 flex-1 truncate text-sm leading-[1.4] text-body">
+        <span className="font-semibold">Radio</span>
+        <span className="text-muted"> — based on {seed.title} · {seed.artist}</span>
+      </p>
+      <Button
+        onClick={player.stopRadio}
+        className="!px-3 !py-1 !text-[0.8125rem] font-ui"
+        aria-label="Stop radio"
+      >
+        Stop
+      </Button>
+    </div>
+  );
+}
+
+/** Label of the queue shuffle button for the three-state mode. */
+export function shuffleButtonLabel(mode: 'off' | 'shuffle' | 'smart'): string {
+  if (mode === 'smart') return 'Smart shuffle';
+  if (mode === 'shuffle') return 'Shuffle on';
+  return 'Shuffle';
 }
 
 /** One upcoming row: tap to jump here, ✕ to drop it from the queue. */
@@ -136,6 +173,7 @@ export default function NPQueue() {
 
   return (
     <div ref={drag.containerRef} className="h-full overflow-y-auto overflow-x-hidden px-2 py-2">
+      <RadioBanner />
       <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2">
         <p className="m-0 text-sm font-medium text-muted">
           {queue.length
@@ -146,6 +184,7 @@ export default function NPQueue() {
           <Button
             startIcon={<ShuffleIcon fontSize="small" />}
             onClick={player.toggleShuffle}
+            aria-label={`Shuffle: ${player.shuffleMode === 'smart' ? 'Smart shuffle' : player.shuffleMode === 'shuffle' ? 'On' : 'Off'}`}
             className={cn(
               // MUI's `size="small"` has no kit equivalent: 18px inline
               // padding (the theme's paddingInline), 4px block, 13px label.
@@ -153,7 +192,7 @@ export default function NPQueue() {
               !player.shuffle && '!text-body',
             )}
           >
-            Shuffle
+            {shuffleButtonLabel(player.shuffleMode)}
           </Button>
           <Button
             startIcon={<TrashIcon fontSize="small" />}

@@ -48,11 +48,11 @@ export default function NPControls({ phone = false }: { phone?: boolean }) {
       )}
     >
       <IconButton
-        aria-label={player.shuffle ? 'Shuffle on' : 'Shuffle off'}
+        aria-label={`Shuffle: ${player.shuffleMode === 'smart' ? 'Smart shuffle' : player.shuffleMode === 'shuffle' ? 'On' : 'Off'}`}
         aria-pressed={player.shuffle}
         onClick={player.toggleShuffle}
         className={cn(
-          '![transition:background-color_160ms_ease,color_160ms_ease]',
+          'relative ![transition:background-color_160ms_ease,color_160ms_ease]',
           phone ? 'size-12' : 'size-11',
           player.shuffle
             ? '!bg-accent-fg/14 !text-accent-fg hover:!bg-accent-fg/22'
@@ -60,6 +60,11 @@ export default function NPControls({ phone = false }: { phone?: boolean }) {
         )}
       >
         <ShuffleIcon fontSize="small" />
+        {/* Smart shuffle wears a dot so the third state reads at a glance —
+            same icon, same tint, one extra mark (see `toggleShuffle`). */}
+        {player.shuffleMode === 'smart' && (
+          <span className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-accent-fg" aria-hidden />
+        )}
       </IconButton>
 
       <IconButton

@@ -77,6 +77,24 @@ export interface TrackMeta {
 
 export type RepeatMode = 'off' | 'all' | 'one';
 
+/**
+ * Shuffle mode — Phase 6. `off` plays in order, `shuffle` is plain
+ * Fisher-Yates, `smart` is the artist-spread + weighted order in
+ * `player/smartShuffle.ts`. The button cycles off → shuffle → smart → off.
+ */
+export type ShuffleMode = 'off' | 'shuffle' | 'smart';
+
+/**
+ * An endless radio station — Phase 6. `seed` is the song the station was
+ * started from; the station chains onward from each track's related
+ * songs until the user stops it (see `PlayerContext.buildNext`).
+ */
+export interface RadioStation {
+  seed: Track;
+  /** `Date.now()` when the station started. */
+  startedAt: number;
+}
+
 /** Persisted queue/history/seek position — restored on startup. */
 export interface PlaybackSnapshot {
   queue: Track[];
@@ -84,6 +102,10 @@ export interface PlaybackSnapshot {
   currentVideoId: string | null;
   positionMs: number;
   shuffle: boolean;
+  /** Phase 6: the three-state mode (`shuffle` above stays as the on/off mirror). */
+  shuffleMode?: ShuffleMode;
+  /** Phase 6: the radio seed, when a station was running at save time. */
+  radioSeed?: Track | null;
   repeat: RepeatMode;
   updatedAt: number;
 }

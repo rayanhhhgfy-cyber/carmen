@@ -103,6 +103,20 @@ export const RepeatOneIcon = (props: SvgIconProps) => (
   </Solid>
 );
 
+/**
+ * A radio station — a dot with radiating waves (Phase 6). Drawn in the
+ * set's stroked idiom: two arcs each side, one filled dot in the middle.
+ */
+export const RadioIcon = (props: SvgIconProps) => (
+  <Stroke {...props}>
+    <path
+      {...strokeProps}
+      d="M8.46 8.46a5.25 5.25 0 0 0 0 7.08M15.54 8.46a5.25 5.25 0 0 1 0 7.08M5.64 5.64a9.25 9.25 0 0 0 0 12.72M18.36 5.64a9.25 9.25 0 0 1 0 12.72"
+    />
+    <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" />
+  </Stroke>
+);
+
 /* ── chevrons / arrows ───────────────────────────────────────────────── */
 
 /** Down arrow — collapses the mobile panel. */

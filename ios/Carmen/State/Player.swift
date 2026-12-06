@@ -101,13 +101,35 @@ final class Player {
         isMusicVideoMode ? .musicVideo : playbackSource
     }
 
+    /// On/off mirror of `shuffleMode` — kept so existing call sites
+    /// (`player.shuffle = true` before a shuffled play) need no change.
     var shuffle: Bool {
-        get { _shuffle }
+        get { shuffleMode != .off }
+        set { shuffleMode = newValue ? .normal : .off }
+    }
+
+    /// Phase 6 — three-state shuffle (`off` | `normal` | `smart`), stored
+    /// as its raw string so the mode survives a relaunch. A device that
+    /// only ever knew the old boolean gets `normal` when it was on.
+    var shuffleMode: ShuffleMode {
+        get { ShuffleMode(rawValue: _shuffleModeRaw) ?? .off }
         set {
-            _shuffle = newValue
-            UserDefaults.standard.set(newValue, forKey: Self.shuffleKey)
+            _shuffleModeRaw = newValue.rawValue
+            UserDefaults.standard.set(newValue.rawValue, forKey: Self.shuffleModeKey)
         }
     }
+
+    /// Cycle off → shuffle → smart shuffle → off (the transport button).
+    func cycleShuffleMode() {
+        shuffleMode = shuffleMode.next()
+    }
+
+    // MARK: Radio (Phase 6)
+
+    /// The running radio station's seed — nil when no station runs.
+    /// While set, the queue keeps chaining onward from each track's
+    /// related songs until `stopRadio` or a manual play.
+    private(set) var radioSeed: Track?
 
     var repeatMode: RepeatMode {
         get { RepeatMode(rawValue: _repeatModeRaw) ?? .off }
@@ -229,11 +251,21 @@ final class Player {
     /// videoId → adaptive accent hex ("" = no readable colour).
     private var adaptiveHexCache: [String: String] = [:]
 
-    private var _shuffle = false
+    private var _shuffleModeRaw = ShuffleMode.off.rawValue
     private var _repeatModeRaw = RepeatMode.off.rawValue
 
     private static let shuffleKey = "carmen.player.shuffle"
+    private static let shuffleModeKey = "carmen.player.shuffleMode"
     private static let repeatModeKey = "carmen.player.repeat"
+    private static let radioSeedKey = "carmen.player.radioSeed"
+
+    /// The station seed saved at the last start (nil = no station ran).
+    private static func loadRadioSeed() -> Track? {
+        guard let data = UserDefaults.standard.data(forKey: radioSeedKey) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(Track.self, from: data)
+    }
 
     /// Fresh client per request so a Settings base-URL change applies at once.
     private var api: API { API(baseURL: SettingsStore.shared.apiBaseURL) }
@@ -261,8 +293,16 @@ final class Player {
     }
 
     private init() {
-        _shuffle = UserDefaults.standard.bool(forKey: Self.shuffleKey)
+        // Phase 6: the three-state mode supersedes the old boolean — a
+        // device that only ever knew the boolean gets `normal` when it
+        // was on, `off` otherwise.
+        if let raw = UserDefaults.standard.string(forKey: Self.shuffleModeKey) {
+            _shuffleModeRaw = raw
+        } else if UserDefaults.standard.bool(forKey: Self.shuffleKey) {
+            _shuffleModeRaw = ShuffleMode.normal.rawValue
+        }
         _repeatModeRaw = UserDefaults.standard.string(forKey: Self.repeatModeKey) ?? RepeatMode.off.rawValue
+        radioSeed = Self.loadRadioSeed()
         configureAudioSession()
         observePlayback()
         observeAppLifecycle()
@@ -361,7 +401,9 @@ final class Player {
     // MARK: - Queue API
 
     /// Play one track, optionally with sibling tracks queued after it.
+    /// A manual play ends any running radio station.
     func play(_ track: Track, startAt seconds: Double = 0, queue siblings: [Track]? = nil) {
+        stopRadio()
         var list = (siblings ?? []).filter { $0.videoId != track.videoId }
         list.insert(track, at: 0)
         queue = list
@@ -372,6 +414,7 @@ final class Player {
     /// Play a list of tracks starting at `index`.
     func play(_ tracks: [Track], startAt index: Int = 0) {
         guard !tracks.isEmpty else { return }
+        stopRadio()
         queue = tracks
         currentIndex = min(max(index, 0), tracks.count - 1)
         startCurrent(resumeAt: 0)
@@ -534,6 +577,7 @@ final class Player {
 
     func stop() {
         abortCrossfade()
+        stopRadio()
         lyricTask?.cancel()
         relatedTask?.cancel()
         motionTask?.cancel()
@@ -569,8 +613,41 @@ final class Player {
 
     /// "Play similar" — `/watch?videoId=…&radio=true` builds a station around
     /// the seed track (same as the web client's radio button).
-    func playStation(seed: Track) {
-        Task { await loadWatch(videoId: seed.videoId, playlistId: nil, radio: true, prefer: seed.videoId) }
+    /// Start an endless radio station seeded from any song (Phase 6).
+    /// The seed plays now and the queue chains onward from each track's
+    /// related songs (`continueWithRelated` at every queue end) until the
+    /// user stops the station or plays something else by hand. Music
+    /// only — episodes have no related-songs station. This replaces the
+    /// old finite `/watch?radio=true` list: a station must not run dry.
+    func startRadio(seed: Track) {
+        guard PodcastStore.shared.episode(for: seed.videoId) == nil else { return }
+        radioSeed = seed
+        persistRadioSeed()
+        if current?.videoId == seed.videoId {
+            // Already playing: the station just starts here, and anything
+            // lined up after it belongs to the old queue, not the station.
+            queue = [seed]
+            currentIndex = 0
+            persistQueue()
+            return
+        }
+        queue = [seed]
+        currentIndex = 0
+        startCurrent(resumeAt: 0)
+    }
+
+    /// Stop the running station — the queue then ends as usual.
+    func stopRadio() {
+        guard radioSeed != nil else { return }
+        radioSeed = nil
+        UserDefaults.standard.removeObject(forKey: Self.radioSeedKey)
+    }
+
+    private func persistRadioSeed() {
+        guard let seed = radioSeed,
+              let data = try? JSONEncoder().encode(seed)
+        else { return }
+        UserDefaults.standard.set(data, forKey: Self.radioSeedKey)
     }
 
     /// Station / playlist queue from a card tap (`RD…` mix ids, `VL…` lists).
@@ -581,6 +658,7 @@ final class Player {
     /// Queue an album/playlist/related list starting from `track` when given.
     func play(_ tracks: [Track], startingAt track: Track?) {
         guard !tracks.isEmpty else { return }
+        stopRadio()
         if let track, let index = tracks.firstIndex(where: { $0.videoId == track.videoId }) {
             play(tracks, startAt: index)
         } else {
@@ -854,6 +932,25 @@ final class Player {
         retry()
     }
 
+    /// Smart-mode next index: the weighted pick from the queue (never the
+    /// current track; favorites / recent plays up, same artist as the song
+    /// just heard skipped while another artist is lined up). Nil when the
+    /// pick misses — the caller falls through to the plain random pick.
+    private func smartNextIndex() -> Int? {
+        let favorites = Set(LibraryStore.shared.favorites.map(\.videoId))
+        let recents = LibraryStore.shared.recents.map(\.videoId)
+        let lastArtist = current.map { SmartShuffle.primaryArtist(of: $0) }
+        let candidates = queue.enumerated()
+            .filter { $0.offset != currentIndex }.map(\.element)
+        if let pick = SmartShuffle.pickNext(
+            from: candidates, playedIds: [], lastArtist: lastArtist,
+            favorites: favorites, recents: recents
+        ) {
+            return queue.firstIndex(where: { $0.videoId == pick.videoId })
+        }
+        return nil
+    }
+
     private func advance(manual: Bool) {
         guard !queue.isEmpty else { return }
         // A manual skip supersedes any fade in flight — and if the abort
@@ -866,7 +963,12 @@ final class Player {
             return
         }
 
-        if shuffle, queue.count > 1 {
+        if shuffleMode != .off, queue.count > 1 {
+            if shuffleMode == .smart, let next = smartNextIndex() {
+                currentIndex = next
+                startCurrent(resumeAt: 0)
+                return
+            }
             var next = currentIndex
             while next == currentIndex { next = Int.random(in: 0..<queue.count) }
             currentIndex = next
@@ -879,9 +981,19 @@ final class Player {
             startCurrent(resumeAt: 0)
         } else if manual {
             // The user explicitly skipped past the last track — wrap to the
-            // start (Apple Music behaviour).
-            currentIndex = 0
-            startCurrent(resumeAt: 0)
+            // start (Apple Music behaviour), unless a radio station is
+            // running: then the station chains onward instead.
+            if radioSeed != nil, continueWithRelated() {
+            } else {
+                currentIndex = 0
+                startCurrent(resumeAt: 0)
+            }
+        } else if radioSeed != nil {
+            // A radio station chains from the related list; when that list
+            // is empty the station honestly ends instead of replaying history.
+            if !continueWithRelated() {
+                parkAtEnd()
+            }
         } else if continueWithRelated() {
             // Frontend parity: the related list keeps the music going when
             // the queue runs out (starts playback internally).
@@ -889,13 +1001,17 @@ final class Player {
             currentIndex = 0
             startCurrent(resumeAt: 0)
         } else {
-            // Natural end of the queue with repeat off: park at the end.
-            engine.pause()
-            isPlaying = false
-            currentTime = duration
-            syncNowPlaying()
-            pushLiveActivity(force: true)
+            parkAtEnd()
         }
+    }
+
+    /// Natural end of the queue with nothing left to play: park at the end.
+    private func parkAtEnd() {
+        engine.pause()
+        isPlaying = false
+        currentTime = duration
+        syncNowPlaying()
+        pushLiveActivity(force: true)
     }
 
     // MARK: - Crossfade (Phase 2)

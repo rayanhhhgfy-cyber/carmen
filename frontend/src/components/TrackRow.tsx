@@ -12,6 +12,7 @@ import {
 import { Menu, MenuItem } from './ui/Overlay';
 import { useFlag } from '../db/flags';
 import { usePlayer } from '../player/PlayerContext';
+import { isPodcastTrack } from '../services/podcasts/playback';
 import { useTheme } from '../theme/ThemeContext';
 import type { Track, TrackMeta } from '../types/models';
 import { cn } from '../utils/cn';
@@ -30,6 +31,7 @@ import {
   PlayArrowIcon,
   PlusIcon,
   QueueMusicIcon,
+  RadioIcon,
   ShareIcon,
 } from './icons';
 
@@ -267,6 +269,19 @@ export default function TrackRow({
           <ListItemIcon><QueueMusicIcon fontSize="small" /></ListItemIcon>
           Add to queue
         </MenuItem>
+        {/* Radio is music-only: episodes have no related-songs station. */}
+        {!isPodcastTrack(track) && (
+          <MenuItem
+            className="font-ui"
+            onClick={() => {
+              player.startRadio(track);
+              setAnchor(null);
+            }}
+          >
+            <ListItemIcon><RadioIcon fontSize="small" /></ListItemIcon>
+            Start radio
+          </MenuItem>
+        )}
         <MenuItem
           className="font-ui"
           onClick={() => {

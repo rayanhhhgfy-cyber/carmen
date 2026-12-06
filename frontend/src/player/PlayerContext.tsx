@@ -13,6 +13,7 @@ import {
 } from 'react';
 
 import { apiGet, fetchTrackMeta, streamFallbackUrl, streamUrl } from '../api';
+import { getFlagsSnapshot } from '../db/flags';
 import { loadPlayback } from '../db/repos/playback';
 import {
   isDownloaded,
@@ -26,12 +27,14 @@ import { emitTrayState, isTauri, onTrayAction } from '../platform/env';
 import { getSettingsSnapshot, useSettings } from '../settings/store';
 import type {
   LyricsProvider,
+  RadioStation,
   RepeatMode,
+  ShuffleMode,
   Track,
   TrackLyrics,
   TrackMeta,
 } from '../types/models';
-import { addSuggestions, recordPlay } from '../utils/library';
+import { addSuggestions, getLibrarySnapshot, recordPlay } from '../utils/library';
 import { moveItem } from '../utils/reorder';
 import {
   advanceSleepTimer,
@@ -48,6 +51,15 @@ import {
 import { cachedStreamSource, fillStreamCache } from '../utils/streamCache';
 import { normalizeList, normalizeTrack } from '../utils/track';
 import { usePlaybackPersistence } from './persistence';
+import {
+  nextShuffleMode,
+  pickNextSmart,
+  pickRadioNext,
+  primaryArtistOf,
+  restorePlainOrder,
+  smartShuffleOrder,
+  type ShuffleWeights,
+} from './smartShuffle';
 import { useMediaSession } from '../services/mediaSession';
 import { getCachedDirectUrl, resolveDirectStreamUrl, resolveDirectVideoUrl } from '../services/innertube';
 import {
@@ -188,11 +200,30 @@ export interface PlayerContextValue {
   error: string | null;
   dismissError: () => void;
   retry: () => void;
+  /** On/off mirror of `shuffleMode` — kept so existing consumers need no change. */
   shuffle: boolean;
+  /** Three-state shuffle: `off` | `shuffle` (plain) | `smart` (Phase 6). */
+  shuffleMode: ShuffleMode;
+  /** Set the mode directly (reorders the queue, restores plain order on `off`). */
+  setShuffleMode: (mode: ShuffleMode) => void;
+  /**
+   * The running radio station, if any (Phase 6): the seed song the
+   * station was started from. While it is set, the queue keeps chaining
+   * onward from each track's related songs until `stopRadio`.
+   */
+  radio: RadioStation | null;
+  /** Start an endless station seeded from any song (music only). */
+  startRadio: (rawTrack: unknown) => void;
+  /** Stop the running station — the queue then ends as usual. */
+  stopRadio: () => void;
   repeat: RepeatMode;
   sheetOpen: boolean;
   setSheetOpen: (open: boolean) => void;
-  playTrack: (rawTrack: unknown, contextTracks?: unknown[] | null, options?: { openSheet?: boolean }) => void;
+  playTrack: (
+    rawTrack: unknown,
+    contextTracks?: unknown[] | null,
+    options?: { openSheet?: boolean; keepRadio?: boolean },
+  ) => void;
   playAll: (tracks: unknown[], index?: number) => void;
   addToQueue: (rawTrack: unknown) => void;
   playNext: (rawTrack: unknown) => void;
@@ -517,7 +548,29 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [elementDuration, setElementDuration] = useState(0);
   const [buffered, setBuffered] = useState(0);
 
-  const [shuffle, setShuffle] = useState(false);
+  // ── Shuffle mode + radio (Phase 6) ─────────────────────────────────────
+  // `shuffle` is the on/off mirror the old consumers read; the mode is
+  // the truth. `preShuffleOrderRef` holds the queue's videoId order from
+  // the moment shuffle was enabled, so turning it off restores the plain
+  // order instead of leaving the shuffled one behind.
+  const [shuffleMode, setShuffleModeState] = useState<ShuffleMode>('off');
+  const shuffle = shuffleMode !== 'off';
+  const preShuffleOrderRef = useRef<string[] | null>(null);
+  const [radio, setRadio] = useState<RadioStation | null>(null);
+
+  /**
+   * The smart-shuffle weights, read fresh from the on-device stores at
+   * pick time: the favorites flag set + the recents feed (most recent
+   * first). Nothing here is invented — an empty library weighs 1
+   * everywhere, i.e. the unweighted spread.
+   */
+  const currentWeights = useCallback((): ShuffleWeights => {
+    return {
+      favoriteIds: getFlagsSnapshot().favorite,
+      recentIds: getLibrarySnapshot().recent.map((track) => track.videoId),
+    };
+  }, []);
+
   const [repeat, setRepeat] = useState<RepeatMode>('off'); // off | all | one
   const [sheetOpen, setSheetOpen] = useState(false);
   /** Sleep timer (see `utils/sleepTimer.ts`): session-scoped, in-memory. */
@@ -703,8 +756,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             null;
           setQueue(snapshot.queue.filter((track) => track.videoId !== snapshot.currentVideoId));
           setHistory(snapshot.history);
-          setShuffle(snapshot.shuffle);
+          // Phase 6: a pre-v2 row has no mode — the boolean is the mode.
+          setShuffleModeState(
+            snapshot.shuffleMode ?? (snapshot.shuffle ? 'shuffle' : 'off'),
+          );
           setRepeat(snapshot.repeat);
+          if (snapshot.radioSeed) {
+            setRadio({
+              seed: snapshot.radioSeed,
+              startedAt: snapshot.updatedAt || Date.now(),
+            });
+          }
           if (currentTrack) {
             // Seed both refs: the persistence layer never sees a fake "0s"
             // between the restore and the first metadata event.
@@ -736,6 +798,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     queue,
     history,
     shuffle,
+    shuffleMode,
+    radio,
     repeat,
     isPlaying,
     positionRef,
@@ -1183,7 +1247,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [current?.videoId, armWatchdog, abortCrossfade]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const playTrack = useCallback(
-    (rawTrack: unknown, contextTracks: unknown[] | null = null, options: { openSheet?: boolean } = {}) => {
+    (
+      rawTrack: unknown,
+      contextTracks: unknown[] | null = null,
+      options: { openSheet?: boolean; keepRadio?: boolean } = {},
+    ) => {
       const track = normalizeTrack(rawTrack);
       if (!track) return;
       // A manual track change supersedes any fade in flight.
@@ -1210,6 +1278,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         }
         return;
       }
+
+      // Phase 6: picking a different song by hand ends the radio
+      // station — the station only survives its own advances, which pass
+      // `keepRadio`. Tapping the song already playing (the branch above)
+      // leaves the station alone.
+      if (!options.keepRadio) setRadio(null);
 
       if (current) {
         setHistory((previous) => [current, ...previous].slice(0, HISTORY_LIMIT));
@@ -1286,6 +1360,36 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [playTrack],
   );
 
+  /**
+   * Phase 6 — start an endless radio station seeded from any song.
+   * The seed plays now and the queue is replaced by the station: each
+   * track's related songs seed the next pick (`buildNext`), so the
+   * station chains onward until the user stops it or picks another song
+   * by hand. Music only — episodes have no related-songs station, and
+   * audiobook chapters neither, so those are left alone.
+   */
+  const startRadio = useCallback(
+    (rawTrack: unknown) => {
+      const track = normalizeTrack(rawTrack);
+      if (!track || isPodcastTrack(track)) return;
+      setRadio({ seed: track, startedAt: Date.now() });
+      if (current?.videoId === track.videoId) {
+        // Already playing: the station just starts here, and anything
+        // lined up after it belongs to the old queue, not the station.
+        setQueue([]);
+        return;
+      }
+      setQueue([]);
+      playTrack(track, null, { keepRadio: true, openSheet: true });
+    },
+    [current, playTrack],
+  );
+
+  /** Phase 6 — stop the running station; the queue then ends as usual. */
+  const stopRadio = useCallback(() => {
+    setRadio(null);
+  }, []);
+
   const addToQueue = useCallback((rawTrack: unknown) => {
     const track = normalizeTrack(rawTrack);
     if (!track) return;
@@ -1313,7 +1417,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       ) {
         return previous;
       }
-      return moveItem(previous, from, to);
+      const moved = moveItem(previous, from, to);
+      // Phase 6: a manual reorder while shuffled is the user's plain
+      // order — carry it into the pre-shuffle snapshot so turning
+      // shuffle off keeps the reorder instead of undoing it.
+      if (preShuffleOrderRef.current) {
+        const ids = [...preShuffleOrderRef.current];
+        const at = ids.indexOf(previous[from].videoId);
+        if (at >= 0) {
+          const [id] = ids.splice(at, 1);
+          ids.splice(Math.min(to, ids.length), 0, id);
+          preShuffleOrderRef.current = ids;
+        }
+      }
+      return moved;
     });
   }, []);
 
@@ -1322,9 +1439,26 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const buildNext = useCallback(() => {
     // the song that is playing right now never comes back as "next"
     const pending = queue.filter((entry) => entry.videoId !== current?.videoId);
+    const played = new Set<string>([
+      ...(current ? [current.videoId] : []),
+      ...history.map((entry) => entry.videoId),
+    ]);
+    const weights = currentWeights();
+    const lastArtist = current ? primaryArtistOf(current) : null;
 
     if (pending.length) {
-      if (shuffle) {
+      // Phase 6 — smart mode picks weighted (favorites / recent plays
+      // up, same artist as the song just heard skipped while any other
+      // artist is lined up); plain shuffle stays a uniform random pick.
+      if (shuffleMode === 'smart') {
+        const pick = pickNextSmart(pending, { playedIds: played, lastArtist, weights });
+        if (pick) {
+          return {
+            track: pick,
+            rest: pending.filter((entry) => entry.videoId !== pick.videoId),
+          };
+        }
+      } else if (shuffleMode === 'shuffle') {
         const index = Math.floor(Math.random() * pending.length);
         return {
           track: pending[index],
@@ -1335,15 +1469,26 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
 
     if (related.length) {
-      const played = new Set([
-        current?.videoId,
-        ...history.map((entry) => entry.videoId),
-      ]);
       const fresh = related.filter((entry) => !played.has(entry.videoId));
       const pool = fresh.length ? fresh : related;
-      const pick = shuffle ? pool[Math.floor(Math.random() * pool.length)] : pool[0];
+      // Phase 6 — the radio station chains here: each track's related
+      // songs are the next pool, picked smart (no repeats in the
+      // session, no back-to-back artist, favorites weighed up). Smart
+      // shuffle without a station picks the same way from the related
+      // list; plain shuffle stays random; off takes the top related.
+      const pick =
+        radio || shuffleMode === 'smart'
+          ? pickRadioNext(pool, { playedIds: played, lastArtist, weights })
+          : shuffleMode === 'shuffle'
+            ? pool[Math.floor(Math.random() * pool.length)]
+            : pool[0];
       return { track: pick, rest: null };
     }
+
+    // Phase 6: a radio station never replays the history to fill a gap
+    // — when its related list is empty (fetch failed, or nothing came
+    // back) the station honestly ends instead of looping old songs.
+    if (radio) return { track: null, rest: null };
 
     if (repeat === 'all' && history.length) {
       const oldestFirst = [...history].reverse();
@@ -1351,7 +1496,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
 
     return { track: null, rest: null };
-  }, [queue, related, repeat, shuffle, history, current]);
+  }, [queue, related, repeat, shuffleMode, history, current, radio, currentWeights]);
 
   const next = useCallback(
     (auto = false) => {
@@ -1381,9 +1526,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (rest) setQueue(rest);
-      playTrack(track);
+      // Phase 6: an advance the station itself drove keeps the station
+      // alive — `playTrack` would otherwise end it as a manual pick.
+      playTrack(track, null, { keepRadio: radio !== null });
     },
-    [buildNext, current, meta, playTrack, repeat, seek],
+    [buildNext, current, meta, playTrack, repeat, seek, radio],
   );
 
   /**
@@ -1636,13 +1783,46 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     ],
   );
 
+  /**
+   * Phase 6 — set the shuffle mode. Enabling from off snapshots the
+   * queue's plain order first; plain shuffle Fisher-Yates it, smart
+   * shuffle reorders it with the artist-spread + weights. Switching
+   * between the two on-modes reorders again and keeps the snapshot.
+   * Turning it off restores the plain order (tracks added while
+   * shuffled land at the end, in the order they were added).
+   */
+  const setShuffleMode = useCallback(
+    (mode: ShuffleMode) => {
+      if (mode === shuffleMode) return;
+      if (mode === 'off') {
+        const snapshot = preShuffleOrderRef.current;
+        preShuffleOrderRef.current = null;
+        if (snapshot) {
+          setQueue((currentQueue) => restorePlainOrder(currentQueue, snapshot));
+        }
+      } else {
+        if (shuffleMode === 'off') {
+          setQueue((currentQueue) => {
+            preShuffleOrderRef.current = currentQueue.map((track) => track.videoId);
+            return currentQueue;
+          });
+        }
+        if (mode === 'shuffle') {
+          setQueue((currentQueue) => shuffled(currentQueue));
+        } else {
+          const weights = currentWeights();
+          setQueue((currentQueue) => smartShuffleOrder(currentQueue, weights));
+        }
+      }
+      setShuffleModeState(mode);
+    },
+    [shuffleMode, currentWeights],
+  );
+
+  /** Cycle off → shuffle → smart shuffle → off (the transport button). */
   const toggleShuffle = useCallback(() => {
-    setShuffle((value) => {
-      const enabled = !value;
-      if (enabled) setQueue((currentQueue) => shuffled(currentQueue));
-      return enabled;
-    });
-  }, []);
+    setShuffleMode(nextShuffleMode(shuffleMode));
+  }, [shuffleMode, setShuffleMode]);
 
   const cycleRepeat = useCallback(() => {
     setRepeat((value) => (value === 'off' ? 'all' : value === 'all' ? 'one' : 'off'));
@@ -2346,6 +2526,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       dismissError,
       retry,
       shuffle,
+      shuffleMode,
+      setShuffleMode,
+      radio,
+      startRadio,
+      stopRadio,
       repeat,
       sheetOpen,
       setSheetOpen,
@@ -2387,6 +2572,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       dismissError,
       retry,
       shuffle,
+      shuffleMode,
+      setShuffleMode,
+      radio,
+      startRadio,
+      stopRadio,
       repeat,
       sheetOpen,
       playTrack,

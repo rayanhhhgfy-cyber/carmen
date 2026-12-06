@@ -362,18 +362,35 @@ struct NowPlayingView: View {
         .padding(.bottom, 18)
     }
 
+    /// Tint of the shuffle button: the accent while any shuffle mode is
+    /// on, secondary while it is off.
+    private var shuffleTint: Color {
+        player.shuffleMode == .off ? .secondary : Color.carmen
+    }
+
     /// shuffle · previous · play · next · repeat — Apple Music's order.
+    /// The shuffle button cycles off → shuffle → smart shuffle; smart
+    /// wears a sparkle badge so the third state reads at a glance.
     private var transport: some View {
         HStack(spacing: 0) {
             Button {
-                player.shuffle.toggle()
+                player.cycleShuffleMode()
             } label: {
-                Image(systemName: "shuffle")
-                    .font(.title3)
-                    .foregroundStyle(player.shuffle ? Color.carmen : .secondary)
-                    .frame(maxWidth: .infinity)
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "shuffle")
+                        .font(.title3)
+                        .foregroundStyle(shuffleTint)
+                    if player.shuffleMode == .smart {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(Color.carmen)
+                            .offset(x: 7, y: -5)
+                    }
+                }
+                .frame(maxWidth: .infinity)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Shuffle: \(player.shuffleMode.label)")
 
             Button {
                 player.previous()
