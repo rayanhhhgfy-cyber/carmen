@@ -47,16 +47,20 @@ import {
   FullScreenIcon,
   ExitFullScreenIcon,
   LyricsIcon,
+  PictureInPictureIcon,
   QueueMusicIcon,
   RelatedIcon,
   RefreshIcon,
   TuneIcon,
+  VideoIcon,
 } from './icons';
 
 import { useMotionArtwork } from '../artwork/motion';
 import { useVideoPowerGuard } from '../artwork/useVideoPowerGuard';
 import { isTauri } from '../platform/env';
 import { useAnimatedArtwork } from '../settings/store';
+import { isPictureInPictureAvailable, youtubeEmbedUrl } from '../player/musicVideo';
+import { isPodcastTrack } from '../services/podcasts';
 
 /** Tab order inside the player: 0 lyrics · 1 queue · 2 related · 3 audio. */
 const LYRICS_TAB = 0;
@@ -330,10 +334,34 @@ export default function PlayerSheet() {
   const openPanel = (nextTab: number) => {
     setTab(nextTab);
     setPanelOpen(true);
+    // A phone panel takes the screen over and unmounts the video
+    // surface with it — leaving video mode here keeps the audio from
+    // going silent (embed mode mutes the element) while the picture is
+    // gone. Desktop panels sit beside the video, so they never do this.
+    if (!isDesktop && player.videoMode !== 'off') player.exitVideoMode();
   };
 
   // MIGRATION: the kit Tabs calls `onChange(value)` — no MUI event argument.
   const onTabChange = (value: unknown) => setTab(value as number);
+
+  // Phase 5 — the native <video> reports PiP enter/leave so the button
+  // label stays honest when the user leaves PiP from the OS overlay
+  // instead. This sits above the `!track` early return on purpose: a
+  // hook below a conditional return would break the hook order when the
+  // queue is cleared while the sheet is open.
+  useEffect(() => {
+    const video = player.videoElementRef.current;
+    if (player.videoMode !== 'native' || !video) return undefined;
+    const onEnter = () => player.setVideoPiPActive(true);
+    const onLeave = () => player.setVideoPiPActive(false);
+    video.addEventListener('enterpictureinpicture', onEnter);
+    video.addEventListener('leavepictureinpicture', onLeave);
+    return () => {
+      video.removeEventListener('enterpictureinpicture', onEnter);
+      video.removeEventListener('leavepictureinpicture', onLeave);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [player.videoMode, player.videoUrl]);
 
   if (!track) return null;
 
@@ -573,6 +601,126 @@ export default function PlayerSheet() {
   );
 
   /**
+   * Phase 5 — the music-video surface, replacing the cover while video
+   * mode is on (same column width, 16:9 instead of square):
+   *  - native: a muted `<video>` on the direct stream, stapled to the
+   *    `<audio>` master by the player context (rate trims + seeks, EQ
+   *    and speed still apply to what you hear — the video has no sound
+   *    of its own);
+   *  - embed: YouTube's own iframe player (video + audio together),
+   *    used when the same-origin proxy cannot resolve a direct video
+   *    URL — the badge says "Music Video · YouTube" for exactly this
+   *    reason, and the `<audio>` element is muted underneath as the
+   *    clock, so leaving the video resumes audio-only where it left off.
+   * PiP is a real button only in native mode: the embed is a
+   * cross-origin iframe, so no programmatic PiP exists for it — its own
+   * miniplayer button is the PiP there, and the caption says so instead
+   * of showing a button that cannot work.
+   */
+  const videoBox = (
+    <div className={cn('relative mx-auto w-full', COVER_MAXW[coverSize])}>
+      {player.videoMode === 'native' && player.videoUrl ? (
+        <video
+          ref={(el) => {
+            player.videoElementRef.current = el;
+          }}
+          src={player.videoUrl}
+          autoPlay
+          muted
+          playsInline
+          preload="auto"
+          aria-label={`Music video for ${track.title}`}
+          className="relative z-[1] w-full rounded-[28px] object-cover"
+          style={{ aspectRatio: '16 / 9', boxShadow: 'var(--shadow-elev-10)' }}
+        />
+      ) : (
+        <iframe
+          src={youtubeEmbedUrl(track.videoId)}
+          title={`Music video for ${track.title}`}
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+          allowFullScreen
+          className="relative z-[1] w-full rounded-[28px] border-0"
+          style={{ aspectRatio: '16 / 9', boxShadow: 'var(--shadow-elev-10)' }}
+        />
+      )}
+      <div className="mt-2 flex items-center justify-center gap-2">
+        {player.videoMode === 'native' && isPictureInPictureAvailable() && (
+          <button
+            type="button"
+            onClick={player.toggleVideoPiP}
+            className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface/60 px-3 py-1.5 text-xs font-semibold text-body transition-colors hover:bg-hover active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-accent"
+          >
+            <PictureInPictureIcon fontSize="small" />
+            {player.videoPiPActive ? 'Exit picture-in-picture' : 'Picture-in-picture'}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={player.exitVideoMode}
+          className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface/60 px-3 py-1.5 text-xs font-semibold text-body transition-colors hover:bg-hover active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-accent"
+        >
+          Audio only
+        </button>
+      </div>
+      {player.videoMode === 'embed' && (
+        <p className="mt-1 text-center text-xs leading-[1.4] text-muted">
+          Playing in YouTube&rsquo;s player — use its miniplayer button for
+          picture-in-picture.
+        </p>
+      )}
+    </div>
+  );
+
+  /** The cover or the video — one hero visual, never both. */
+  const heroVisual = player.videoMode !== 'off' ? videoBox : artworkBox;
+
+  /** The badge names the picture while video mode is on, not the audio leg. */
+  const badgeSource =
+    player.videoMode === 'native'
+      ? 'musicVideo'
+      : player.videoMode === 'embed'
+        ? 'musicVideoEmbed'
+        : player.playbackSource;
+
+  /**
+   * The Watch row under the badge: the "Watch video" button for songs
+   * (never for speech — episodes and audiobook chapters have no music
+   * video), an honest "no music video" line for tracks proven video-less
+   * instead of a button that opens nothing, and the resolve error when
+   * one happened. While video mode is on this row stays empty — the
+   * surface above it already carries the PiP / Audio-only controls.
+   */
+  const videoRow =
+    !isPodcastTrack(track) && player.videoMode === 'off' ? (
+      <div className="mt-1.5 flex flex-col items-center gap-1 md:items-start">
+        {player.videoAvailable === 'unavailable' ? (
+          <span className="text-xs leading-[1.4] text-disabled">
+            No music video for this song
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={player.enterVideoMode}
+            disabled={player.videoLoading}
+            className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface/60 px-3 py-1.5 text-xs font-semibold text-body transition-colors hover:bg-hover active:scale-[0.98] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-accent"
+          >
+            {player.videoLoading ? (
+              <Spinner size={14} color="inherit" />
+            ) : (
+              <VideoIcon fontSize="small" />
+            )}
+            {player.videoLoading ? 'Finding the video…' : 'Watch video'}
+          </button>
+        )}
+        {player.videoError && (
+          <span role="alert" className="text-xs leading-[1.4] text-muted">
+            {player.videoError}
+          </span>
+        )}
+      </div>
+    ) : null;
+
+  /**
    * Title · explicit badge · artist · album — the metadata both layouts
    * share; only the title's weight differs (hero `h5` on the phone, the
    * `h6` that has always sat beside the desktop columns). The `md:`
@@ -610,13 +758,16 @@ export default function PlayerSheet() {
         </span>
       )}
       {/* Playing-from badge: names the server/source the song is actually
-          on right now, and follows every fallback switch. Hidden when
-          nothing is playing, so it can never show a stale server. */}
-      {player.playbackSource && (
+          on right now, and follows every fallback switch — or the picture
+          while video mode is on ("Music Video" / "Music Video · YouTube").
+          Hidden when nothing is playing, so it can never show a stale
+          server. The Watch row below it is the music-video entry point. */}
+      {badgeSource && (
         <div className="mt-1.5 flex justify-center md:justify-start">
-          <SourceBadge source={player.playbackSource} />
+          <SourceBadge source={badgeSource} />
         </div>
       )}
+      {videoRow}
     </>
   );
 
@@ -852,7 +1003,7 @@ export default function PlayerSheet() {
     // short screen the bottom simply clips instead of scrolling; the
     // bottom padding clears the home indicator where the OS reports one
     <div className="relative z-[1] flex min-h-0 flex-1 flex-col overflow-hidden px-5 pb-[max(env(safe-area-inset-bottom),1rem)] pt-1">
-      {artworkBox}
+      {heroVisual}
       {mobileTitleBlock}
       {errorAlert}
       {scrubber}
@@ -898,7 +1049,7 @@ export default function PlayerSheet() {
     <div className="relative z-[1] grid min-h-0 flex-1 grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] gap-x-8 gap-y-4 overflow-hidden pb-6 md:px-8">
       {/* ── Left: cover, centred in its column ─────────────────────── */}
       <div className="flex min-h-0 min-w-0 items-center justify-center py-4">
-        {artworkBox}
+        {heroVisual}
       </div>
 
       {/* ── Right: info → scrubber → transport → panels ─────────────── */}
@@ -959,7 +1110,7 @@ export default function PlayerSheet() {
     // the lyrics take the right column in full.
     <div className="relative z-[1] grid min-h-0 flex-1 grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] gap-x-8 overflow-hidden pb-8 md:px-10">
       <div className="flex min-h-0 min-w-0 flex-col items-center justify-center gap-4 py-4">
-        {artworkBox}
+        {heroVisual}
         {cinematicDetails}
       </div>
       <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">

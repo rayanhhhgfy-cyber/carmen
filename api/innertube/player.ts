@@ -46,7 +46,11 @@
  * Request:  POST { "videoId": "<11-char id>" }  (GET ?videoId=… also works,
  *           for the probe page and curl checks.)
  * Response: 200 { url, itag, client, expiresInSeconds, attempts,
- *                   visitorDataRefreshed }
+ *                   visitorDataRefreshed, videoUrl, videoItag, hasVideo }
+ *           (Phase 5: `videoUrl` is the direct mp4 video URL for the
+ *           same /player answer, `hasVideo` false means the answer
+ *           carried no playable video format — the track has no music
+ *           video. A 502 carries no video information either way.)
  *           400 bad videoId · 405 wrong method · 502 no client resolved
  *           (body: { error, attempts } — the attempts array is the
  *           diagnostics the player log and bug reports need).
@@ -378,6 +382,10 @@ interface PlayerFormat {
   mimeType?: unknown;
   url?: unknown;
   bitrate?: unknown;
+  width?: unknown;
+  height?: unknown;
+  signatureCipher?: unknown;
+  cipher?: unknown;
 }
 
 function pickDirectAudioFormat(
@@ -415,6 +423,85 @@ function pickDirectAudioFormat(
   return { url: best.url, itag: typeof best.itag === 'number' ? best.itag : 0 };
 }
 
+// ── video format picking (Phase 5: music videos) ─────────────────────────
+
+/**
+ * Best direct VIDEO URL in a `/player` response, or null — the video
+ * twin of `pickDirectAudioFormat`, same rule as the web client's
+ * `pickDirectVideoFormat` (`frontend/src/player/musicVideo.ts`, kept in
+ * sync by hand: a Vercel function cannot import from `frontend/src`).
+ * Only mp4 (`avc1`) video-only formats with a plain `url` count:
+ * the clients that answer without a PoToken return NO progressive
+ * formats at all (measured 2026-12-06 — VISIONOS answers for
+ * q4Rz_DnoA-M, JGwWNGJdvx8, RYUsdVmMxxc carry adaptive video-only +
+ * audio-only only), VP9/WebM is excluded (Safari / AVPlayer cannot
+ * decode it reliably), and ciphered formats are excluded like the
+ * audio pick. itag 136 (720p) wins; otherwise the tallest format at
+ * or under 720p; otherwise the smallest mp4 video format there is.
+ */
+function pickDirectVideoFormat(
+  streamingData: unknown,
+): { url: string; itag: number; width: number; height: number } | null {
+  if (!streamingData || typeof streamingData !== 'object') return null;
+  const data = streamingData as { adaptiveFormats?: unknown; formats?: unknown };
+  const formats = [
+    ...(Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : []),
+    ...(Array.isArray(data.formats) ? data.formats : []),
+  ] as PlayerFormat[];
+  const video = formats.filter(
+    (format) =>
+      typeof format.mimeType === 'string' &&
+      format.mimeType.startsWith('video/mp4') &&
+      typeof format.url === 'string' &&
+      format.url.length > 0 &&
+      typeof format.signatureCipher !== 'string' &&
+      typeof format.cipher !== 'string',
+  );
+  if (!video.length) return null;
+  const asNumber = (value: unknown): number => {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string') {
+      const parsed = Number.parseInt(value, 10);
+      return Number.isFinite(parsed) ? parsed : 0;
+    }
+    return 0;
+  };
+  const toPicked = (format: (typeof video)[number]) => ({
+    url: format.url as string,
+    itag: asNumber(format.itag),
+    width: asNumber(format.width),
+    height: asNumber(format.height),
+  });
+  for (const format of video) {
+    if (format.itag === 136 && typeof format.url === 'string') return toPicked(format);
+  }
+  const withHeight = video
+    .map(toPicked)
+    .filter((picked) => picked.height > 0)
+    .sort((a, b) => a.height - b.height);
+  if (withHeight.length) {
+    const atOrUnder = withHeight.filter((picked) => picked.height <= 720);
+    return atOrUnder[atOrUnder.length - 1] ?? withHeight[0] ?? null;
+  }
+  const first = video[0];
+  return first ? toPicked(first) : null;
+}
+
+/**
+ * Whether a `/player` OK answer carries a playable video: not a live
+ * stream (a live picture cannot be seeked onto the audio clock) and a
+ * video format picked. This is the honest "has a music video" signal
+ * the web player shows — a track whose /player answer has no video
+ * format gets no Watch button at all.
+ */
+function hasVideoInResponse(json: Record<string, unknown>): boolean {
+  const playability = json.playabilityStatus as { status?: unknown } | undefined;
+  if (playability?.status !== 'OK') return false;
+  const details = json.videoDetails as { isLiveContent?: unknown } | undefined;
+  if (details?.isLiveContent === true) return false;
+  return pickDirectVideoFormat(json.streamingData) !== null;
+}
+
 // ── resolve ───────────────────────────────────────────────────────────────
 
 interface ResolveResult {
@@ -424,6 +511,17 @@ interface ResolveResult {
   expiresInSeconds: string | null;
   attempts: ProxyAttempt[];
   visitorDataRefreshed: boolean;
+  /**
+   * Phase 5 — the track's music video, resolved from the SAME /player
+   * answer as the audio (no extra round trip): the direct mp4 video
+   * URL, or null when the answer carried no playable video format.
+   * `hasVideo` is false only when a /player OK answer had no video
+   * format — the honest "this song has no music video" signal; null
+   * never occurs here (a resolve only returns after an OK answer).
+   */
+  videoUrl: string | null;
+  videoItag: number | null;
+  hasVideo: boolean;
 }
 
 function isBotCheck(attempt: ProxyAttempt): boolean {
@@ -468,6 +566,7 @@ async function resolveDirectStreamUrl(videoId: string): Promise<ResolveResult> {
       const picked = pickDirectAudioFormat(json.streamingData);
       if (!picked) continue;
       const streamingData = json.streamingData as { expiresInSeconds?: unknown } | undefined;
+      const video = pickDirectVideoFormat(json.streamingData);
       return {
         url: picked.url,
         itag: picked.itag,
@@ -478,6 +577,9 @@ async function resolveDirectStreamUrl(videoId: string): Promise<ResolveResult> {
             : null,
         attempts: [...attempts],
         visitorDataRefreshed,
+        videoUrl: video?.url ?? null,
+        videoItag: video?.itag ?? null,
+        hasVideo: hasVideoInResponse(json),
       };
     }
     return null;

@@ -28,7 +28,9 @@ export type PlaybackSourceId =
   | 'direct'
   | 'custom'
   | 'podcast'
-  | 'audiobook';
+  | 'audiobook'
+  | 'musicVideo'
+  | 'musicVideoEmbed';
 
 /** The exact words the badge shows for each source. */
 export const PLAYBACK_SOURCE_LABELS: Record<PlaybackSourceId, string> = {
@@ -39,6 +41,14 @@ export const PLAYBACK_SOURCE_LABELS: Record<PlaybackSourceId, string> = {
   custom: 'Carmen Server',
   podcast: 'Podcast',
   audiobook: 'Audiobook',
+  /**
+   * Phase 5 — the picture is showing, so the badge names the picture,
+   * not the audio leg underneath: "Music Video" for the native direct
+   * video stream, "Music Video · YouTube" for the iframe embed
+   * (YouTube's own player chrome — said so, not hidden).
+   */
+  musicVideo: 'Music Video',
+  musicVideoEmbed: 'Music Video · YouTube',
 };
 
 /** Host of the demo/relay server (see `api.ts`: `streamFallbackUrl`). */

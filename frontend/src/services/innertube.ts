@@ -151,6 +151,17 @@ export interface DirectStreamResult {
   /** Registry key of the client that produced the URL. */
   client: string;
   attempts: InnertubeAttempt[];
+  /**
+   * Phase 5 — the same /player answer's video, picked by the proxy
+   * (`pickDirectVideoFormat` in `api/innertube/player.ts`): the direct
+   * mp4 video URL, or null when the answer carried no playable video
+   * format. `hasVideo` is false only when a /player OK answer had no
+   * video format (the track has no music video); null when the proxy
+   * never answered (bot-checked, unreachable) — unknown, not absent.
+   */
+  videoUrl: string | null;
+  videoItag: number | null;
+  hasVideo: boolean | null;
 }
 
 /** Injectable dependencies — tests pass a mocked fetch. */
@@ -257,6 +268,10 @@ interface CachedDirectUrl {
   itag: number;
   client: string;
   expiresAt: number;
+  /** Phase 5: the same answer's video URL / itag / has-video flag. */
+  videoUrl: string | null;
+  videoItag: number | null;
+  hasVideo: boolean | null;
 }
 
 const directUrlCache = new Map<string, CachedDirectUrl>();
@@ -273,6 +288,9 @@ function rememberDirectUrl(
     itag: result.itag,
     client: result.client,
     expiresAt: Date.now() + Math.min(ttl, DIRECT_URL_TTL_CAP_MS),
+    videoUrl: result.videoUrl,
+    videoItag: result.videoItag,
+    hasVideo: result.hasVideo,
   });
   while (directUrlCache.size > DIRECT_URL_CACHE_LIMIT) {
     const oldest = directUrlCache.keys().next().value;
@@ -290,13 +308,27 @@ function rememberDirectUrl(
  */
 export function getCachedDirectUrl(
   videoId: string,
-): { url: string; itag: number; client: string } | null {
+): {
+  url: string;
+  itag: number;
+  client: string;
+  videoUrl: string | null;
+  videoItag: number | null;
+  hasVideo: boolean | null;
+} | null {
   const cached = directUrlCache.get(videoId);
   if (!cached || cached.expiresAt <= Date.now()) {
     if (cached) directUrlCache.delete(videoId);
     return null;
   }
-  return { url: cached.url, itag: cached.itag, client: cached.client };
+  return {
+    url: cached.url,
+    itag: cached.itag,
+    client: cached.client,
+    videoUrl: cached.videoUrl,
+    videoItag: cached.videoItag,
+    hasVideo: cached.hasVideo,
+  };
 }
 
 // ── session latch ─────────────────────────────────────────────────────────
@@ -339,6 +371,10 @@ interface ProxyResolveResponse {
   expiresInSeconds?: unknown;
   attempts?: unknown;
   error?: unknown;
+  /** Phase 5: the same /player answer's video (see DirectStreamResult). */
+  videoUrl?: unknown;
+  videoItag?: unknown;
+  hasVideo?: unknown;
 }
 
 function isAttemptArray(value: unknown): value is InnertubeAttempt[] {
@@ -372,7 +408,15 @@ export async function resolveDirectStreamUrl(
   if (directUnavailable) return null;
   const cached = getCachedDirectUrl(videoId);
   if (cached) {
-    return { url: cached.url, itag: cached.itag, client: cached.client, attempts: [] };
+    return {
+      url: cached.url,
+      itag: cached.itag,
+      client: cached.client,
+      attempts: [],
+      videoUrl: cached.videoUrl,
+      videoItag: cached.videoItag,
+      hasVideo: cached.hasVideo,
+    };
   }
   const { fetchImpl } = resolveDeps(deps);
   const startedAt = Date.now();
@@ -425,6 +469,10 @@ export async function resolveDirectStreamUrl(
     itag: typeof payload.itag === 'number' ? payload.itag : 0,
     client: typeof payload.client === 'string' ? payload.client : 'proxy',
     attempts: proxyAttempts,
+    videoUrl:
+      typeof payload.videoUrl === 'string' && payload.videoUrl ? payload.videoUrl : null,
+    videoItag: typeof payload.videoItag === 'number' ? payload.videoItag : null,
+    hasVideo: typeof payload.hasVideo === 'boolean' ? payload.hasVideo : null,
   };
   rememberDirectUrl(videoId, result, payload.expiresInSeconds);
   directUnavailable = false;
@@ -432,4 +480,30 @@ export async function resolveDirectStreamUrl(
     `[innertube] resolved ${videoId} via proxy (${result.client}, itag ${result.itag})`,
   );
   return result;
+}
+
+// ── music video (Phase 5) ─────────────────────────────────────────────────
+
+/**
+ * The direct video URL for *videoId* (Phase 5), from the same proxy
+ * resolve as the audio URL — one POST answers both, so this is a thin
+ * wrapper over `resolveDirectStreamUrl`, not a second network call.
+ * Returns the video URL + whether the track is known to have a video:
+ * `{ videoUrl: null, hasVideo: false }` is the honest "no music video"
+ * answer (a /player OK answer with no video format); `{ videoUrl:
+ * null, hasVideo: null }` means the proxy never answered (bot-checked
+ * or unreachable) — unknown, and the caller falls back to the YouTube
+ * embed instead of claiming anything.
+ */
+export async function resolveDirectVideoUrl(
+  videoId: string,
+  deps?: InnertubeDeps,
+): Promise<{ videoUrl: string | null; videoItag: number | null; hasVideo: boolean | null }> {
+  const resolved = await resolveDirectStreamUrl(videoId, deps);
+  if (!resolved) return { videoUrl: null, videoItag: null, hasVideo: null };
+  return {
+    videoUrl: resolved.videoUrl,
+    videoItag: resolved.videoItag,
+    hasVideo: resolved.hasVideo,
+  };
 }

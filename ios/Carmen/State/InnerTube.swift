@@ -110,6 +110,12 @@ actor InnerTubeClient {
     private var anonVisitorData: String?
     private var anonVisitorDataFetchedAt: Date?
 
+    /// videoId → whether a `/player` OK answer carried a playable video
+    /// format (mp4, plain URL, not live). Written whenever ANY /player
+    /// answer is seen — the audio resolve informs the Watch button with
+    /// no extra round trip. Nil = no answer seen yet (unknown).
+    private var videoAvailability: [String: Bool] = [:]
+
     private init() {}
 
     // MARK: - Resolve
@@ -138,6 +144,75 @@ actor InnerTubeClient {
             }
         }
         return nil
+    }
+
+    // MARK: - Music video (Phase 5)
+
+    /// One resolved music-video stream: the direct mp4 URL + its size.
+    /// Video-only (no audio track) — the player mutes it and staples it
+    /// to the audio engine's clock, Spotless-style.
+    struct VideoStream: Sendable {
+        let url: URL
+        let itag: Int
+        let width: Int
+        let height: Int
+    }
+
+    /// Whether `videoId` is known to have a playable video (`true`), known
+    /// to have none (`false` — a `/player` OK answer with no video format),
+    /// or not yet known (`nil` — no /player answer seen for it).
+    func videoAvailability(for videoId: String) -> Bool? {
+        videoAvailability[videoId]
+    }
+
+    /// Direct video URL for `videoId`, or nil when the track has no
+    /// playable video (or the direct path cannot resolve it). Same
+    /// two-pass visitorData walk as `resolveDirectURL`; the availability
+    /// is recorded either way, so a failed probe still answers the Watch
+    /// button honestly.
+    func resolveVideoURL(videoId: String) async -> VideoStream? {
+        for forceRefresh in [false, true] {
+            guard let visitorData = await self.visitorData(forceRefresh: forceRefresh) else {
+                DebugLog.log("innertube", "no visitorData for video \(videoId)")
+                return nil
+            }
+            if let response = await playerResponse(
+                videoId: videoId, client: InnerTubeClients.visionOS, visitorData: visitorData
+            ),
+                let streamingData = response.streamingData,
+                let picked = Self.pickVideo(from: streamingData),
+                let urlString = picked.url, let url = URL(string: urlString)
+            {
+                DebugLog.log(
+                    "innertube",
+                    "resolved video \(videoId) via VISIONOS (itag \(picked.itag))"
+                )
+                return VideoStream(
+                    url: url, itag: picked.itag,
+                    width: picked.width ?? 0, height: picked.height ?? 0
+                )
+            }
+            if !forceRefresh {
+                DebugLog.log(
+                    "innertube", "VISIONOS video failed for \(videoId), refreshing visitorData"
+                )
+            }
+        }
+        return nil
+    }
+
+    /// Record whether `response` carries a playable video for `videoId`:
+    /// not a live stream (a live picture cannot be seeked onto the audio
+    /// clock) and a video format picked. A response with no streamingData
+    /// is not "unavailable" — it is no answer at all, and leaves a
+    /// previous verdict alone.
+    private func noteVideoAvailability(videoId: String, response: PlayerResponse) {
+        guard let streamingData = response.streamingData else { return }
+        if response.videoDetails?.isLiveContent == true {
+            videoAvailability[videoId] = false
+            return
+        }
+        videoAvailability[videoId] = Self.pickVideo(from: streamingData) != nil
     }
 
     // MARK: - visitorData
@@ -234,11 +309,14 @@ actor InnerTubeClient {
 
     // MARK: - /player
 
-    /// One /player attempt with one client. Logs why it failed and returns
-    /// nil — the caller decides whether to retry or fall back.
-    private func player(
+    /// One /player attempt with one client: the decoded response, or nil.
+    /// Logs why it failed — the caller decides whether to retry or fall
+    /// back. A successful (OK) answer also records whether the track has
+    /// a playable video, so the audio resolve informs the Watch button
+    /// with no extra round trip.
+    private func playerResponse(
         videoId: String, client: InnerTubeClientIdentity, visitorData: String
-    ) async -> URL? {
+    ) async -> PlayerResponse? {
         do {
             let response = try await postPlayer(
                 videoId: videoId, client: client, visitorData: visitorData
@@ -251,20 +329,8 @@ actor InnerTubeClient {
                 )
                 return nil
             }
-            guard let streamingData = response.streamingData,
-                let picked = Self.pickAudio(from: streamingData),
-                let urlString = picked.url, let url = URL(string: urlString)
-            else {
-                DebugLog.log(
-                    "innertube",
-                    "\(client.clientName) OK for \(videoId) but no direct audio format"
-                )
-                return nil
-            }
-            DebugLog.log(
-                "innertube", "resolved \(videoId) via \(client.clientName) (itag \(picked.itag))"
-            )
-            return url
+            noteVideoAvailability(videoId: videoId, response: response)
+            return response
         } catch {
             DebugLog.log(
                 "innertube",
@@ -272,6 +338,31 @@ actor InnerTubeClient {
             )
             return nil
         }
+    }
+
+    /// One /player attempt with one client, audio URL only. Logs why it
+    /// failed and returns nil — the caller decides whether to retry or
+    /// fall back.
+    private func player(
+        videoId: String, client: InnerTubeClientIdentity, visitorData: String
+    ) async -> URL? {
+        guard let response = await playerResponse(
+            videoId: videoId, client: client, visitorData: visitorData
+        ),
+            let streamingData = response.streamingData,
+            let picked = Self.pickAudio(from: streamingData),
+            let urlString = picked.url, let url = URL(string: urlString)
+        else {
+            DebugLog.log(
+                "innertube",
+                "\(client.clientName) OK for \(videoId) but no direct audio format"
+            )
+            return nil
+        }
+        DebugLog.log(
+            "innertube", "resolved \(videoId) via \(client.clientName) (itag \(picked.itag))"
+        )
+        return url
     }
 
     /// POST youtubei/v1/player. Body shape mirrors Spotless's PlayerBody
@@ -361,6 +452,42 @@ actor InnerTubeClient {
         }
         return audio.max(by: { ($0.bitrate ?? 0) < ($1.bitrate ?? 0) })
     }
+
+    /// Best direct video URL in a /player response, or nil — the video
+    /// twin of `pickAudio`, same rule as the web client's
+    /// `pickDirectVideoFormat` (`frontend/src/player/musicVideo.ts`)
+    /// and the proxy (`api/innertube/player.ts`): only mp4 (`avc1`)
+    /// video-only formats carrying a plain `url` count. The clients
+    /// that answer without a PoToken return NO progressive formats at
+    /// all (measured 2026-12-06 — VISIONOS answers for q4Rz_DnoA-M,
+    /// JGwWNGJdvx8, RYUsdVmMxxc carry adaptive video-only + audio-only
+    /// only), VP9 is excluded (AVPlayer cannot decode it), and ciphered
+    /// formats are excluded like the audio pick. itag 136 (720p) wins;
+    /// otherwise the tallest format at or under 720p; otherwise the
+    /// smallest mp4 video format there is.
+    private static func pickVideo(from streamingData: PlayerResponse.StreamingData) -> PlayerResponse
+        .StreamingData.Format?
+    {
+        let formats = (streamingData.adaptiveFormats ?? []) + (streamingData.formats ?? [])
+        let video = formats.filter { format in
+            guard let mime = format.mimeType, mime.hasPrefix("video/mp4") else { return false }
+            guard let url = format.url, !url.isEmpty else { return false }
+            return format.signatureCipher == nil && format.cipher == nil
+        }
+        guard !video.isEmpty else { return nil }
+        if let preferred = video.first(where: { $0.itag == 136 }) {
+            return preferred
+        }
+        let withHeight = video.filter { ($0.height ?? 0) > 0 }
+            .sorted { ($0.height ?? 0) < ($1.height ?? 0) }
+        if let tallestUnder = withHeight.filter({ ($0.height ?? 0) <= 720 }).last {
+            return tallestUnder
+        }
+        if let smallest = withHeight.first {
+            return smallest
+        }
+        return video.first
+    }
 }
 
 // MARK: - Models
@@ -422,11 +549,13 @@ private struct PlayerResponse: Decodable {
             let url: String?
             let mimeType: String?
             let bitrate: Int?
+            let width: Int?
+            let height: Int?
             let signatureCipher: String?
             let cipher: String?
 
             private enum CodingKeys: String, CodingKey {
-                case itag, url, mimeType, bitrate, signatureCipher, cipher
+                case itag, url, mimeType, bitrate, width, height, signatureCipher, cipher
             }
 
             /// Manual decode so one odd field (a string where a number
@@ -438,6 +567,8 @@ private struct PlayerResponse: Decodable {
                 url = try? container.decode(String.self, forKey: .url)
                 mimeType = try? container.decode(String.self, forKey: .mimeType)
                 bitrate = (try? container.decode(LenientInt.self, forKey: .bitrate))?.value
+                width = (try? container.decode(LenientInt.self, forKey: .width))?.value
+                height = (try? container.decode(LenientInt.self, forKey: .height))?.value
                 signatureCipher = try? container.decode(String.self, forKey: .signatureCipher)
                 cipher = try? container.decode(String.self, forKey: .cipher)
             }
@@ -447,6 +578,14 @@ private struct PlayerResponse: Decodable {
         let formats: [Format]?
     }
 
+    /// The video the /player answer is about — only `isLiveContent` is
+    /// read (a live picture cannot be seeked onto the audio clock, so a
+    /// live track has no music video here).
+    struct VideoDetails: Decodable {
+        let isLiveContent: Bool?
+    }
+
     let playabilityStatus: PlayabilityStatus?
     let streamingData: StreamingData?
+    let videoDetails: VideoDetails?
 }

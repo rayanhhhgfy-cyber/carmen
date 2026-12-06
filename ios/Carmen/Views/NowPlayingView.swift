@@ -108,11 +108,57 @@ struct NowPlayingView: View {
         VStack(spacing: 0) {
             artworkArea(for: track)
             metadata(for: track)
+            videoRow(for: track)
             scrubber
             transport
             Spacer(minLength: 8)
         }
         .padding(.horizontal, 24)
+    }
+
+    /// Phase 5 — the music-video entry point, between the metadata and
+    /// the scrubber: a "Watch video" button for songs (never for speech
+    /// — episodes and audiobook chapters have no music video), an honest
+    /// "no music video" line for tracks proven video-less instead of a
+    /// button that opens nothing, and the resolve error when one
+    /// happened. While video mode is on this row stays empty — the video
+    /// surface above it already carries the PiP / Audio-only controls.
+    @ViewBuilder
+    private func videoRow(for track: Track) -> some View {
+        if !isSpeechVideoId(track.videoId), !player.isMusicVideoMode {
+            if let available = player.musicVideoAvailable, !available {
+                Text("No music video for this song")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 10)
+            } else {
+                Button {
+                    player.setMusicVideoEnabled(true)
+                } label: {
+                    HStack(spacing: 6) {
+                        if player.musicVideoLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "play.rectangle.on.rectangle")
+                        }
+                        Text(player.musicVideoLoading ? "Finding the video…" : "Watch video")
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.carmen)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+                .disabled(player.musicVideoLoading)
+                .padding(.bottom, 6)
+                if let error = player.musicVideoError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.bottom, 10)
+                }
+            }
+        }
     }
 
     /// Grabber + eyebrow row — also the drag zone that collapses the player.
@@ -167,35 +213,83 @@ struct NowPlayingView: View {
         )
     }
 
-    /// Motion video when the track has it, the static cover otherwise — both
-    /// growing with the sheet so the player feels like it left the mini bar.
-    /// A video podcast episode shows its own video instead (same engine,
-    /// so the transport below stays in sync with the picture).
+    /// The music video when it is showing (16:9, with its PiP /
+    /// Audio-only controls underneath), motion video when the track has
+    /// it, the static cover otherwise — both growing with the sheet so
+    /// the player feels like it left the mini bar. A video podcast
+    /// episode shows its own video instead (same engine, so the
+    /// transport below stays in sync with the picture).
     @ViewBuilder
     private func artworkArea(for track: Track) -> some View {
-        let expansion = player.expansion
-        Group {
-            if let videoPlayer = player.videoPlayer {
-                VideoPlayer(player: videoPlayer)
-            } else if let motionURL = player.motionArtworkURL {
-                MotionArtworkView(
-                    urlString: motionURL,
-                    artworkID: "carmen.\(track.album?.id ?? track.videoId)",
-                    staticURL: track.artwork,
-                    staticFallbackURL: track.artworkAlt
+        if player.isMusicVideoMode, let videoPlayer = player.musicVideoPlayer {
+            VStack(spacing: 10) {
+                MusicVideoView(
+                    player: videoPlayer,
+                    onPiPControllerReady: { player.musicVideoPiPController = $0 },
+                    onPiPActiveChange: { player.setMusicVideoPiPActive($0) }
                 )
-            } else {
-                ArtworkView(url: track.artwork, fallbackURL: track.artworkAlt, cornerRadius: 12)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(color: .black.opacity(0.35), radius: 22, y: 12)
+                musicVideoControls
             }
+            .frame(maxHeight: 420)
+            .padding(.bottom, 20)
+        } else {
+            let expansion = player.expansion
+            Group {
+                if let videoPlayer = player.videoPlayer {
+                    VideoPlayer(player: videoPlayer)
+                } else if let motionURL = player.motionArtworkURL {
+                    MotionArtworkView(
+                        urlString: motionURL,
+                        artworkID: "carmen.\(track.album?.id ?? track.videoId)",
+                        staticURL: track.artwork,
+                        staticFallbackURL: track.artworkAlt
+                    )
+                } else {
+                    ArtworkView(url: track.artwork, fallbackURL: track.artworkAlt, cornerRadius: 12)
+                }
+            }
+            .aspectRatio(1, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .shadow(color: .black.opacity(0.35), radius: 22, y: 12)
+            .scaleEffect(0.5 + 0.5 * expansion)
+            .opacity(0.35 + 0.65 * expansion)
+            .frame(maxHeight: 420)
+            .padding(.bottom, 20)
         }
-        .aspectRatio(1, contentMode: .fit)
-        .frame(maxWidth: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .shadow(color: .black.opacity(0.35), radius: 22, y: 12)
-        .scaleEffect(0.5 + 0.5 * expansion)
-        .opacity(0.35 + 0.65 * expansion)
-        .frame(maxHeight: 420)
-        .padding(.bottom, 20)
+    }
+
+    /// PiP + back-to-audio under the video. The PiP button is only there
+    /// on devices that support it — the Player reports the rest.
+    private var musicVideoControls: some View {
+        HStack(spacing: 16) {
+            if AVPictureInPictureController.isPictureInPictureSupported() {
+                Button {
+                    player.toggleMusicVideoPiP()
+                } label: {
+                    Label(
+                        player.isMusicVideoPiPActive
+                            ? "Exit picture-in-picture" : "Picture-in-picture",
+                        systemImage: "pip.enter"
+                    )
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+            }
+            Button {
+                player.setMusicVideoEnabled(false)
+            } label: {
+                Label("Audio only", systemImage: "music.note")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     private func metadata(for track: Track) -> some View {
@@ -224,9 +318,10 @@ struct NowPlayingView: View {
                 }
                 // Where the song is actually playing from — the same
                 // source the player committed to (YouTube Music /
-                // Render Relay / Downloaded …). Hidden while the next
+                // Render Relay / Downloaded …), or "Music Video" while
+                // the picture is showing. Hidden while the next
                 // track is still resolving its source.
-                if let source = player.playbackSource {
+                if let source = player.displayedPlaybackSource {
                     Text(source.label)
                         .font(.caption2)
                         .foregroundStyle(.secondary)

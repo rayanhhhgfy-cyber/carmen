@@ -6,6 +6,7 @@
 //
 
 import AVFoundation
+import AVKit
 import Foundation
 import MediaPlayer
 import Observation
@@ -43,7 +44,7 @@ private func repeatModeSymbol(_ mode: RepeatMode) -> String {
 /// Render relay when it runs on Rayyan's Render host, the demo relay
 /// when it runs on the demo host, and a custom server otherwise.
 enum PlaybackSource: String, Sendable {
-    case downloaded, direct, render, relay, custom, podcast, audiobook
+    case downloaded, direct, render, relay, custom, podcast, audiobook, musicVideo
 
     var label: String {
         switch self {
@@ -54,6 +55,9 @@ enum PlaybackSource: String, Sendable {
         case .custom: return "Carmen Server"
         case .podcast: return "Podcast"
         case .audiobook: return "Audiobook"
+        /// Phase 5 — the picture is showing, so the badge names the
+        /// picture, not the audio leg underneath.
+        case .musicVideo: return "Music Video"
         }
     }
 
@@ -90,6 +94,12 @@ final class Player {
     /// player commits to a source, so it can never name a source the
     /// engine already left.
     private(set) var playbackSource: PlaybackSource?
+
+    /// The label the Now Playing screen shows: the picture while video
+    /// mode is on (Phase 5), the audio source otherwise.
+    var displayedPlaybackSource: PlaybackSource? {
+        isMusicVideoMode ? .musicVideo : playbackSource
+    }
 
     var shuffle: Bool {
         get { _shuffle }
@@ -468,6 +478,8 @@ final class Player {
             engine.play()
             isPlaying = true
         }
+        // The muted picture follows the engine transport.
+        syncMusicVideo()
         syncNowPlaying()
         pushLiveActivity(force: true)
     }
@@ -488,6 +500,8 @@ final class Player {
             toleranceAfter: .zero
         )
         currentTime = target
+        // The muted picture jumps with the audio (a forced seek, not a trim).
+        syncMusicVideo(forceSeek: true)
         syncNowPlaying()
         pushLiveActivity(force: true)
     }
@@ -524,6 +538,9 @@ final class Player {
         relatedTask?.cancel()
         motionTask?.cancel()
         directResolveTask?.cancel()
+        disableMusicVideo()
+        musicVideoAvailable = nil
+        musicVideoError = nil
         engine.pause()
         engine.replaceCurrentItem(with: nil)
         isPlaying = false
@@ -612,6 +629,13 @@ final class Player {
         // the crossfade adoption sets it below), so the label clears
         // instead of naming the previous song's source while buffering.
         playbackSource = nil
+        // A new track starts audio-only: the picture never carries
+        // across (the next song needs its own resolve), and the
+        // availability is re-derived from this track's own /player
+        // answer (see startCurrent).
+        disableMusicVideo()
+        musicVideoAvailable = nil
+        musicVideoError = nil
         if !pendingAutoRetry { streamAutoRetries = 0 }
         pendingAutoRetry = false
         isBuffering = true
@@ -718,6 +742,12 @@ final class Player {
             if Task.isCancelled { return }
             guard self.current?.videoId == track.videoId else { return }
             self.playbackSource = resolved.source
+            // The audio resolve already asked /player for this track —
+            // its answer carries the video verdict too (nil when the
+            // audio came from the server stream: unknown, not absent).
+            self.musicVideoAvailable = await InnerTubeClient.shared.videoAvailability(
+                for: track.videoId
+            )
             let asset = AVURLAsset(url: resolved.url)
             // The delegate must be attached before the asset is ever used.
             asset.resourceLoader.setDelegate(self.streamLoader, queue: self.streamLoaderQueue)
@@ -964,6 +994,181 @@ final class Player {
         guard let index else { return }
         sponsorBlockSkipped[index] = true
         seek(to: sponsorBlockSegments[index].end)
+    }
+
+    // MARK: - Music video (Phase 5)
+
+    /// Whether the picture is showing instead of the artwork. The queue,
+    /// lyrics and audio controls (EQ / speed / sleep timer) are untouched
+    /// by video mode — the engine stays the master clock in both modes.
+    private(set) var isMusicVideoMode = false
+    /// Three-way availability for the current track: `true` = a playable
+    /// video resolved, `false` = a /player OK answer carried no video
+    /// format (the song has no music video), `nil` = no /player answer
+    /// seen yet (audio came from a download or the server stream).
+    private(set) var musicVideoAvailable: Bool?
+    private(set) var musicVideoLoading = false
+    private(set) var musicVideoError: String?
+    /// The muted picture player (nil unless video mode is on). Its sound
+    /// is off — what you hear is the engine, with the EQ / speed that
+    /// already apply to it; the picture is stapled to the engine clock
+    /// by `syncMusicVideo` (Spotless's rule: a seek costs ~1s of
+    /// re-buffering, a rate change is nearly free).
+    private(set) var musicVideoPlayer: AVPlayer?
+    /// The PiP controller the video view builds around its player layer
+    /// — the Now Playing PiP button drives it from here.
+    var musicVideoPiPController: AVPictureInPictureController?
+    private(set) var isMusicVideoPiPActive = false
+    private var musicVideoTask: Task<Void, Never>?
+    private var musicVideoSyncTimer: Timer?
+
+    /// Show (or hide) the current song's music video. Speech (podcast
+    /// episodes, audiobook chapters) has no music video, and a track
+    /// proven video-less says so instead of opening anything. The video
+    /// URL resolves on demand — a song's audio resolve may already have
+    /// answered the availability question for free (see `startCurrent`).
+    func setMusicVideoEnabled(_ enabled: Bool) {
+        if !enabled {
+            disableMusicVideo()
+            return
+        }
+        guard let track = current, !isSpeechVideoId(track.videoId) else { return }
+        if musicVideoAvailable == false {
+            musicVideoError = "No music video for this song."
+            return
+        }
+        // Already showing (or resolving) — a second tap is a no-op.
+        if isMusicVideoMode || musicVideoLoading { return }
+        musicVideoLoading = true
+        musicVideoError = nil
+        musicVideoTask?.cancel()
+        musicVideoTask = Task { [weak self] in
+            guard let self else { return }
+            let videoId = track.videoId
+            let stream = await InnerTubeClient.shared.resolveVideoURL(videoId: videoId)
+            guard !Task.isCancelled else { return }
+            guard self.current?.videoId == videoId else { return }
+            self.musicVideoLoading = false
+            guard let stream else {
+                // The resolve records availability either way: false
+                // means the /player answer had no video format.
+                let available = await InnerTubeClient.shared.videoAvailability(for: videoId)
+                self.musicVideoAvailable = available
+                self.musicVideoError =
+                    available == false
+                    ? "No music video for this song."
+                    : "The video could not be loaded."
+                return
+            }
+            self.musicVideoAvailable = true
+            self.startMusicVideo(stream: stream, for: track)
+        }
+    }
+
+    private func startMusicVideo(stream: InnerTubeClient.VideoStream, for track: Track) {
+        let videoPlayer = AVPlayer(playerItem: AVPlayerItem(url: stream.url))
+        videoPlayer.isMuted = true
+        videoPlayer.volume = 0
+        videoPlayer.defaultRate = Float(AudioSettingsStore.shared.speed)
+        // The video is a picture, not a second soundtrack: it never
+        // becomes the audio session's player.
+        videoPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        musicVideoPlayer = videoPlayer
+        isMusicVideoMode = true
+        syncMusicVideo(forceSeek: true)
+        // Keep the picture trimmed onto the engine clock, one step a
+        // second while it shows.
+        musicVideoSyncTimer?.invalidate()
+        musicVideoSyncTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) {
+            [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncMusicVideo()
+            }
+        }
+        DebugLog.log("player", "music video on \(track.videoId) (itag \(stream.itag))")
+    }
+
+    private func disableMusicVideo() {
+        let wasOn = isMusicVideoMode
+        musicVideoTask?.cancel()
+        musicVideoTask = nil
+        musicVideoSyncTimer?.invalidate()
+        musicVideoSyncTimer = nil
+        if let controller = musicVideoPiPController, controller.isPictureInPictureActive {
+            controller.stopPictureInPicture()
+        }
+        musicVideoPiPController = nil
+        musicVideoPlayer?.pause()
+        musicVideoPlayer = nil
+        isMusicVideoMode = false
+        isMusicVideoPiPActive = false
+        musicVideoLoading = false
+        if wasOn {
+            DebugLog.log("player", "music video off")
+        }
+    }
+
+    /// One sync step for the muted picture player: play/pause with the
+    /// engine, seek when the gap is too big to trim, trim the rate when
+    /// it is small. The engine is the master clock; the picture never
+    /// drives anything.
+    private func syncMusicVideo(forceSeek: Bool = false) {
+        guard isMusicVideoMode, let videoPlayer = musicVideoPlayer else { return }
+        if !isPlaying {
+            if videoPlayer.rate != 0 { videoPlayer.pause() }
+            return
+        }
+        let engineRate = Double(AudioSettingsStore.shared.speed)
+        if videoPlayer.rate == 0 {
+            videoPlayer.defaultRate = Float(engineRate)
+            videoPlayer.play()
+        }
+        let audioTime = currentTime
+        let videoTime = videoPlayer.currentTime().seconds
+        guard videoTime.isFinite, audioTime.isFinite else { return }
+        let drift = videoTime - audioTime
+        let gap = abs(drift)
+        if forceSeek || gap > 1.0 {
+            videoPlayer.seek(
+                to: CMTime(seconds: max(0, audioTime), preferredTimescale: 600),
+                toleranceBefore: .zero,
+                toleranceAfter: .zero
+            )
+            videoPlayer.rate = Float(engineRate)
+            return
+        }
+        if gap > 0.15 {
+            let trim = max(-0.05, min(0.05, -drift * 0.25))
+            videoPlayer.rate = Float(engineRate * (1 + trim))
+        } else if abs(Double(videoPlayer.rate) - engineRate) > 0.001 {
+            videoPlayer.rate = Float(engineRate)
+        }
+    }
+
+    /// Called by the video view when PiP starts/stops (the OS overlay
+    /// can close PiP too) — the button label follows it.
+    func setMusicVideoPiPActive(_ active: Bool) {
+        isMusicVideoPiPActive = active
+    }
+
+    /// Picture-in-picture for the music video. The button is the control:
+    /// PiP keeps the picture playing while the app is backgrounded or the
+    /// user browses elsewhere in the app (the audio background mode is
+    /// already on), and the audio keeps playing from the engine either way.
+    func toggleMusicVideoPiP() {
+        guard isMusicVideoMode, let controller = musicVideoPiPController else {
+            musicVideoError = "Picture-in-picture needs the video player — open the video first."
+            return
+        }
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            musicVideoError = "Picture-in-picture is not available on this device."
+            return
+        }
+        if controller.isPictureInPictureActive {
+            controller.stopPictureInPicture()
+        } else {
+            controller.startPictureInPicture()
+        }
     }
 
     /// The AVPlayer for the inline video surface, when the current track

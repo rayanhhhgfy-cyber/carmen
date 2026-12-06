@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type MutableRefObject,
   type ReactNode,
   type RefObject,
   type SyntheticEvent,
@@ -48,7 +49,7 @@ import { cachedStreamSource, fillStreamCache } from '../utils/streamCache';
 import { normalizeList, normalizeTrack } from '../utils/track';
 import { usePlaybackPersistence } from './persistence';
 import { useMediaSession } from '../services/mediaSession';
-import { getCachedDirectUrl, resolveDirectStreamUrl } from '../services/innertube';
+import { getCachedDirectUrl, resolveDirectStreamUrl, resolveDirectVideoUrl } from '../services/innertube';
 import {
   episodeAudioUrl,
   getEpisodeProgressSync,
@@ -63,6 +64,15 @@ import {
   shouldAttemptDirectResolve,
 } from './playbackSource';
 import { STALL_WATCHDOG_MS, isStalledLoad } from './stallWatchdog';
+import {
+  VIDEO_SYNC_INTERVAL_MS,
+  isPictureInPictureAvailable,
+  selectVideoTransport,
+  videoAvailabilityFromResolve,
+  videoSyncAction,
+  type VideoAvailability,
+  type VideoMode,
+} from './musicVideo';
 import { useAdaptiveAccent } from '../theme/adaptiveAccent';
 import { AudioEngine, type GraphStatus } from './audioEngine';
 import {
@@ -152,6 +162,29 @@ export interface PlayerContextValue {
    * after a fallback switch.
    */
   playbackSource: PlaybackSourceId | null;
+  /**
+   * Phase 5 — music videos. `videoMode` is the surface showing right
+   * now (`off` = artwork as today, `native` = the direct video stream
+   * in a muted `<video>` synced to this `<audio>`, `embed` = the
+   * YouTube iframe embed). `videoAvailable` is the honest three-way
+   * answer for the current track (`available` / `unavailable` /
+   * `unknown` — see `player/musicVideo.ts`); `videoUrl` is the native
+   * stream when one resolved. The queue, lyrics and audio controls
+   * (EQ / speed / sleep timer) are untouched by video mode — the
+   * `<audio>` element stays the master clock in both modes.
+   */
+  videoMode: VideoMode;
+  videoAvailable: VideoAvailability;
+  videoLoading: boolean;
+  videoError: string | null;
+  videoUrl: string | null;
+  videoPiPActive: boolean;
+  /** The native `<video>` element, attached by the player sheet. */
+  videoElementRef: MutableRefObject<HTMLVideoElement | null>;
+  enterVideoMode: () => void;
+  exitVideoMode: () => void;
+  toggleVideoPiP: () => void;
+  setVideoPiPActive: (active: boolean) => void;
   error: string | null;
   dismissError: () => void;
   retry: () => void;
@@ -392,6 +425,90 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [buffering, setBuffering] = useState(false);
   /** Which source is actually playing right now (see the context value). */
   const [playbackSource, setPlaybackSource] = useState<PlaybackSourceId | null>(null);
+
+  // ── Music videos (Phase 5) ─────────────────────────────────────────────
+  // The `<audio>` element stays the master clock in both video modes:
+  // native mode shows a MUTED `<video>` (its picture trimmed onto the
+  // audio clock by `syncVideoElement`), embed mode shows YouTube's own
+  // player (video + audio together) while this `<audio>` is muted and
+  // keeps playing underneath as the clock — so the queue, the sleep
+  // timer and the end-of-track advance all keep working, and leaving
+  // the embed resumes audio-only exactly where it left off (unmute).
+  // EQ / speed still apply to what you hear: the EQ graph rides the
+  // `<audio>` element, and the video rate follows the audio rate.
+  const [videoMode, setVideoMode] = useState<VideoMode>('off');
+  const [videoAvailable, setVideoAvailable] = useState<VideoAvailability>('unknown');
+  const [videoLoading, setVideoLoading] = useState(false);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [videoPiPActive, setVideoPiPActive] = useState(false);
+  /** The native `<video>` element — attached by the player sheet. */
+  const videoElementRef = useRef<HTMLVideoElement | null>(null);
+  /** Mirror of `videoMode` for the stable sync callback below. */
+  const videoModeRef = useRef<VideoMode>('off');
+  /** Current track id for the async video resolve guards. */
+  const currentVideoIdRef = useRef<string | null>(null);
+  /** Serial for the in-flight video resolve — a newer tap supersedes it. */
+  const videoResolveSerialRef = useRef(0);
+  useEffect(() => {
+    videoModeRef.current = videoMode;
+  }, [videoMode]);
+  useEffect(() => {
+    currentVideoIdRef.current = current?.videoId ?? null;
+  }, [current?.videoId]);
+
+  /**
+   * One sync step for the muted native `<video>`: play/pause with the
+   * audio, seek when the gap is too big to trim, trim the rate when it
+   * is small (see `videoSyncAction` — the Spotless rule: a seek costs
+   * ~1s of re-buffering, a rate change is nearly free). Stable identity
+   * (refs only) so the transport callbacks and the tick can all call it.
+   */
+  const syncVideoElement = useCallback((forceSeek = false) => {
+    const video = videoElementRef.current;
+    const audio = audioRef.current;
+    if (!video || !audio || videoModeRef.current !== 'native') return;
+    if (audio.paused) {
+      if (!video.paused) video.pause();
+      return;
+    }
+    if (video.paused) {
+      const attempt = video.play();
+      if (attempt) attempt.catch(() => undefined);
+    }
+    if (forceSeek) {
+      video.currentTime = Math.max(0, audio.currentTime);
+      video.playbackRate = audio.playbackRate;
+      return;
+    }
+    const action = videoSyncAction({
+      audioTime: audio.currentTime,
+      videoTime: video.currentTime,
+      audioRate: audio.playbackRate,
+    });
+    if (action.kind === 'seek') {
+      video.currentTime = action.to;
+    } else if (action.kind === 'rate') {
+      video.playbackRate = action.rate;
+    } else if (video.playbackRate !== audio.playbackRate) {
+      video.playbackRate = audio.playbackRate;
+    }
+  }, []);
+
+  /**
+   * Record what a direct resolve learned about a track's video — only
+   * when the track is still the current one. The video URL / has-video
+   * flag ride the audio resolve, so this costs no extra network.
+   */
+  const noteDirectVideo = useCallback(
+    (videoId: string, info: { videoUrl?: string | null; hasVideo?: boolean | null }) => {
+      if (currentVideoIdRef.current !== videoId) return;
+      setVideoAvailable(videoAvailabilityFromResolve(info));
+      setVideoUrl(info.videoUrl ?? null);
+    },
+    [],
+  );
+
   const [error, setError] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   // What the `<audio>` element reports for the container — untrustworthy on
@@ -669,7 +786,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     } else {
       audio.pause();
     }
-  }, [current, abortCrossfade]);
+    // The muted video follows the audio transport (see syncVideoElement).
+    syncVideoElement();
+  }, [current, abortCrossfade, syncVideoElement]);
 
   // ── Sleep timer driver ────────────────────────────────────────────────
   // The machine lives in `utils/sleepTimer.ts`; this is the thin driver
@@ -772,6 +891,41 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [current?.videoId, sleepTimer]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  /**
+   * Music video state follows the track (Phase 5): a new song starts
+   * audio-only, the picture off — video mode never carries across a
+   * track change, because the next song needs its own resolve. What
+   * does carry is the knowledge: when the next track's direct URL is
+   * already cached (tap-prime, preload, or an earlier play), its video
+   * fields come with it, so the Watch button knows at once whether
+   * this song has a video. The `<audio>` element is unmuted here too —
+   * an embed-mode mute must never leak into the next song.
+   */
+  useEffect(() => {
+    const videoId = current?.videoId ?? null;
+    exitVideoMode();
+    if (!videoId) {
+      setVideoAvailable('unknown');
+      setVideoUrl(null);
+      return;
+    }
+    const cached = getCachedDirectUrl(videoId);
+    setVideoAvailable(videoAvailabilityFromResolve(cached ?? {}));
+    setVideoUrl(cached?.videoUrl ?? null);
+  }, [current?.videoId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Closing the sheet leaves video mode: the video surface unmounts with it. */
+  useEffect(() => {
+    if (!sheetOpen) exitVideoMode();
+  }, [sheetOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** The native video's sync tick — one step a second while it shows. */
+  useEffect(() => {
+    if (videoMode !== 'native') return undefined;
+    const timer = window.setInterval(() => syncVideoElement(), VIDEO_SYNC_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [videoMode, syncVideoElement]);
+
   const seek = useCallback((time: number) => {
     const audio = audioRef.current;
     if (!audio || !Number.isFinite(time)) return;
@@ -782,7 +936,141 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     // A manual rewind re-arms the end-of-song watchdog so reaching the end
     // again still advances the queue.
     trackEndedRef.current = false;
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    // The muted video jumps with the audio (a forced seek, not a trim).
+    syncVideoElement(true);
+  }, [syncVideoElement]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Music videos: enter / exit / picture-in-picture (Phase 5) ───────────
+
+  /**
+   * Leave video mode: the artwork comes back, the `<audio>` element is
+   * unmuted (embed mode muted it), and any open PiP window is closed.
+   * The song keeps playing from exactly where it is — switching back
+   * to audio resumes audio-only, never restarts.
+   */
+  const exitVideoMode = useCallback(() => {
+    videoResolveSerialRef.current += 1;
+    setVideoMode('off');
+    setVideoLoading(false);
+    setVideoError(null);
+    setVideoPiPActive(false);
+    const audio = audioRef.current;
+    if (audio) audio.muted = false;
+    if (typeof document !== 'undefined' && document.pictureInPictureElement) {
+      document.exitPictureInPicture().catch(() => undefined);
+    }
+  }, []);
+
+  /** How long the native video resolve may take before the embed wins. */
+  const VIDEO_RESOLVE_TIMEOUT_MS = 5000;
+
+  /**
+   * Show the current song's music video. Speech (podcast episodes,
+   * audiobook chapters) has no music video — the button is never
+   * offered there, and this is the backstop. A track proven video-less
+   * says so instead of opening anything. Otherwise the native resolve
+   * is tried with a 5s cap (the same-origin proxy is bot-checked on
+   * Vercel's IPs as of 2026-12-06, so it usually fails fast): a video
+   * URL means the native muted `<video>`; no URL means the YouTube
+   * embed fallback — YouTube's own player, labelled as such in the
+   * badge. Nothing here ever opens a dead surface.
+   */
+  const enterVideoMode = useCallback(() => {
+    const track = current;
+    if (!track || isPodcastTrack(track)) return;
+    if (videoAvailable === 'unavailable') {
+      setVideoError('No music video for this song.');
+      return;
+    }
+    // A cached video URL (from the load-effect resolve, or the preload)
+    // goes native at once — no second resolve.
+    const cached = getCachedDirectUrl(track.videoId);
+    if (cached?.videoUrl) {
+      setVideoAvailable('available');
+      setVideoUrl(cached.videoUrl);
+      setVideoError(null);
+      setVideoMode('native');
+      const audio = audioRef.current;
+      if (audio) audio.muted = false;
+      syncVideoElement(true);
+      return;
+    }
+    setVideoLoading(true);
+    setVideoError(null);
+    const serial = videoResolveSerialRef.current + 1;
+    videoResolveSerialRef.current = serial;
+    const videoId = track.videoId;
+    const timeout = new Promise<null>((resolve) => {
+      window.setTimeout(() => resolve(null), VIDEO_RESOLVE_TIMEOUT_MS);
+    });
+    void Promise.race([resolveDirectVideoUrl(videoId), timeout]).then((resolved) => {
+      if (serial !== videoResolveSerialRef.current) return;
+      if (currentVideoIdRef.current !== videoId) return;
+      setVideoLoading(false);
+      if (resolved && resolved.videoUrl) {
+        setVideoAvailable('available');
+        setVideoUrl(resolved.videoUrl);
+        setVideoError(null);
+        setVideoMode('native');
+        const audio = audioRef.current;
+        if (audio) audio.muted = false;
+        syncVideoElement(true);
+        return;
+      }
+      if (resolved && resolved.hasVideo === false) {
+        setVideoAvailable('unavailable');
+        setVideoUrl(null);
+        setVideoError('No music video for this song.');
+        return;
+      }
+      // No native stream (proxy bot-checked or timed out) — the embed
+      // is the transport that actually plays. The `<audio>` element is
+      // muted and keeps playing underneath as the clock.
+      const transport = selectVideoTransport({
+        videoUrl: resolved?.videoUrl ?? null,
+        availability: videoAvailabilityFromResolve(resolved ?? {}),
+      });
+      if (transport === 'none') {
+        setVideoAvailable('unavailable');
+        setVideoError('No music video for this song.');
+        return;
+      }
+      setVideoUrl(null);
+      setVideoError(null);
+      setVideoMode('embed');
+      const audio = audioRef.current;
+      if (audio) audio.muted = true;
+    });
+  }, [current, videoAvailable, syncVideoElement]);
+
+  /**
+   * Picture-in-picture for the native `<video>` only — the embed is a
+   * cross-origin iframe, so no programmatic PiP exists for it (its own
+   * miniplayer button is the PiP there, and the UI says so instead of
+   * showing a button that cannot work). Toggles: open when closed,
+   * close when open.
+   */
+  const toggleVideoPiP = useCallback(() => {
+    const video = videoElementRef.current;
+    if (videoModeRef.current !== 'native' || !video) {
+      setVideoError('Picture-in-picture needs the video player — open the video first.');
+      return;
+    }
+    if (!isPictureInPictureAvailable()) {
+      setVideoError('Picture-in-picture is not available in this browser.');
+      return;
+    }
+    if (typeof document !== 'undefined' && document.pictureInPictureElement) {
+      document.exitPictureInPicture().catch(() => undefined);
+      return;
+    }
+    const attempt = video.requestPictureInPicture();
+    if (attempt) {
+      attempt.catch(() => {
+        setVideoError('Picture-in-picture was blocked by the browser.');
+      });
+    }
+  }, []);
 
   /**
    * How far the player has already loaded, in seconds.
@@ -1550,6 +1838,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           if (directAttempt) directAttempt.catch(() => setBuffering(false));
           armWatchdog(directSource);
         }
+        // The resolve also answered the video question for this track —
+        // record it even when the swap above did not run (the song is
+        // already playing on the relay), so the Watch button knows.
+        // A failed resolve records nothing: unknown stays unknown, and
+        // the Watch button then tries the embed fallback.
+        if (direct && !cancelled) noteDirectVideo(current.videoId, direct);
       }
     };
     void load();
@@ -2037,6 +2331,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       isPlaying,
       buffering,
       playbackSource,
+      videoMode,
+      videoAvailable,
+      videoLoading,
+      videoError,
+      videoUrl,
+      videoPiPActive,
+      videoElementRef,
+      enterVideoMode,
+      exitVideoMode,
+      toggleVideoPiP,
+      setVideoPiPActive,
       error,
       dismissError,
       retry,
@@ -2069,6 +2374,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       isPlaying,
       buffering,
       playbackSource,
+      videoMode,
+      videoAvailable,
+      videoLoading,
+      videoError,
+      videoUrl,
+      videoPiPActive,
+      enterVideoMode,
+      exitVideoMode,
+      toggleVideoPiP,
       error,
       dismissError,
       retry,
@@ -2190,6 +2504,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     positionRef.current = element.currentTime;
     setCurrentTime(element.currentTime);
     syncBuffered();
+    // The muted native video rides this tick (plus the 1s interval
+    // backstop) — the playhead is the clock it is trimmed onto.
+    syncVideoElement();
     // ── End-of-song watchdog ─────────────────────────────────────
     // The m4a served by `/stream` can carry a corrupted / doubled
     // container that claims more duration than the true song, so the

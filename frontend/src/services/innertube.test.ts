@@ -18,6 +18,7 @@ import {
   pickDirectAudioFormat,
   resetInnertubeState,
   resolveDirectStreamUrl,
+  resolveDirectVideoUrl,
   type InnertubeDeps,
 } from './innertube';
 
@@ -327,5 +328,89 @@ describe('resolveDirectStreamUrl (proxy)', () => {
   it('throws only for a caller bug (empty videoId), never for a failed resolve', async () => {
     const { fetchMock } = createMockFetch(() => new TypeError('Failed to fetch'));
     await expect(resolveDirectStreamUrl('', depsFor(fetchMock))).rejects.toThrow('empty videoId');
+  });
+
+  it('carries the Phase 5 video fields through and caches them', async () => {
+    const { fetchMock } = createMockFetch(() =>
+      mockResponse(
+        proxySuccess({
+          videoUrl: 'https://googlevideo.example/video136',
+          videoItag: 136,
+          hasVideo: true,
+        }),
+      ),
+    );
+    const result = await resolveDirectStreamUrl('RYUsdVmMxxc', depsFor(fetchMock));
+    expect(result!.videoUrl).toBe('https://googlevideo.example/video136');
+    expect(result!.videoItag).toBe(136);
+    expect(result!.hasVideo).toBe(true);
+    // The cached entry carries the video fields too (the player's
+    // synchronous prime reads them without a second resolve).
+    const cached = getCachedDirectUrl('RYUsdVmMxxc');
+    expect(cached?.videoUrl).toBe('https://googlevideo.example/video136');
+    expect(cached?.videoItag).toBe(136);
+    expect(cached?.hasVideo).toBe(true);
+  });
+
+  it('parses hasVideo false (a /player OK answer with no video format)', async () => {
+    const { fetchMock } = createMockFetch(() =>
+      mockResponse(proxySuccess({ videoUrl: null, videoItag: null, hasVideo: false })),
+    );
+    const result = await resolveDirectStreamUrl('abc123', depsFor(fetchMock));
+    expect(result!.videoUrl).toBeNull();
+    expect(result!.videoItag).toBeNull();
+    expect(result!.hasVideo).toBe(false);
+  });
+
+  it('treats missing video fields as unknown, not absent', async () => {
+    const { fetchMock } = createMockFetch(() => mockResponse(proxySuccess()));
+    const result = await resolveDirectStreamUrl('abc123', depsFor(fetchMock));
+    expect(result!.videoUrl).toBeNull();
+    expect(result!.videoItag).toBeNull();
+    expect(result!.hasVideo).toBeNull();
+  });
+});
+
+describe('resolveDirectVideoUrl (Phase 5)', () => {
+  it('returns the video URL + hasVideo from the same proxy resolve', async () => {
+    const { fetchMock, calls } = createMockFetch(() =>
+      mockResponse(
+        proxySuccess({
+          videoUrl: 'https://googlevideo.example/video136',
+          videoItag: 136,
+          hasVideo: true,
+        }),
+      ),
+    );
+    const video = await resolveDirectVideoUrl('RYUsdVmMxxc', depsFor(fetchMock));
+    expect(video).toEqual({
+      videoUrl: 'https://googlevideo.example/video136',
+      videoItag: 136,
+      hasVideo: true,
+    });
+    // One POST total — the video rides the audio resolve, never a second call.
+    expect(calls).toHaveLength(1);
+  });
+
+  it('returns hasVideo false when the proxy says the track has no video', async () => {
+    const { fetchMock } = createMockFetch(() =>
+      mockResponse(proxySuccess({ videoUrl: null, videoItag: null, hasVideo: false })),
+    );
+    expect(await resolveDirectVideoUrl('abc123', depsFor(fetchMock))).toEqual({
+      videoUrl: null,
+      videoItag: null,
+      hasVideo: false,
+    });
+  });
+
+  it('returns all-null when the proxy never answers (unknown, not absent)', async () => {
+    const { fetchMock } = createMockFetch(() =>
+      mockResponse(proxyFailure(), { ok: false, status: 502 }),
+    );
+    expect(await resolveDirectVideoUrl('abc123', depsFor(fetchMock))).toEqual({
+      videoUrl: null,
+      videoItag: null,
+      hasVideo: null,
+    });
   });
 });

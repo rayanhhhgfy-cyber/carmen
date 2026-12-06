@@ -420,6 +420,38 @@ export const ExitFullScreenIcon = (props: SvgIconProps) => (
   </Solid>
 );
 
+/**
+ * Phase 5 — watch the music video: a play button inside a screen.
+ * Custom glyph (no Heroicons video glyph fits the set): a rounded
+ * screen with a play triangle, drawn on the same 24px grid.
+ */
+export const VideoIcon = (props: SvgIconProps) => (
+  <Solid {...props}>
+    <path
+      fillRule="evenodd"
+      d="M3 5.25A2.25 2.25 0 0 1 5.25 3h13.5A2.25 2.25 0 0 1 21 5.25v13.5A2.25 2.25 0 0 1 18.75 21H5.25A2.25 2.25 0 0 1 3 18.75V5.25ZM10.4 8.2a.75.75 0 0 0-1.15.64v6.32c0 .57.63.92 1.15.64l5.2-3.16a.75.75 0 0 0 0-1.28l-5.2-3.16Z"
+      clipRule="evenodd"
+    />
+  </Solid>
+);
+
+/**
+ * Phase 5 — picture-in-picture: a small screen docked in the corner
+ * of a big one. Custom glyph on the same 24px grid.
+ */
+export const PictureInPictureIcon = (props: SvgIconProps) => (
+  <Stroke {...props}>
+    <path
+      {...strokeProps}
+      d="M3.75 5.25h16.5v13.5H3.75V5.25Z"
+    />
+    <path
+      fillRule="evenodd"
+      d="M13.5 12.75h6v4.5h-6v-4.5Z"
+    />
+  </Stroke>
+);
+
 export const InfoIcon = (props: SvgIconProps) => (
   <Solid {...props}>
     <path

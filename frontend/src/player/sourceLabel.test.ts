@@ -134,6 +134,8 @@ describe('PLAYBACK_SOURCE_LABELS', () => {
       custom: 'Carmen Server',
       podcast: 'Podcast',
       audiobook: 'Audiobook',
+      musicVideo: 'Music Video',
+      musicVideoEmbed: 'Music Video · YouTube',
     });
   });
 });
