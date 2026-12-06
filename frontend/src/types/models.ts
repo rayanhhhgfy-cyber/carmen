@@ -122,6 +122,35 @@ export interface Playlist {
   updatedAt: number;
 }
 
+/**
+ * A playlist folder — Phase 8. One level only: folders sit at the Library
+ * root and hold playlists; folders cannot nest. (Spotless nests via a
+ * `parent_id`, but Carmen keeps one level — the flat list stays simple on a
+ * phone and nothing in the Library UI needs a tree.)
+ */
+export interface LibraryFolder {
+  id: number;
+  name: string;
+  position: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/**
+ * A pinned playlist — Phase 8. Pinned playlists render first in the
+ * Library, in pin order. Playlists only: Carmen has no pinnable albums /
+ * artists in its library model, so Spotless's wider pin kinds (album,
+ * artist, folder, podcast) are not ported.
+ */
+export interface PlaylistPin {
+  playlistId: number;
+  position: number;
+  pinnedAt: number;
+}
+
+/** Pin cap — Phase 8, matching Spotless's `MAX_PINS`. */
+export const MAX_PLAYLIST_PINS = 4;
+
 /** A downloaded track joined with its file locations on disk. */
 export interface DownloadedSong extends Track {
   audioPath: string;
@@ -194,6 +223,15 @@ export interface AppSettings {
    * across its words.
    */
   karaokeWords: boolean;
+  /**
+   * Romanized lyrics — under each Japanese, Korean or Chinese line, show
+   * its Latin-script reading (romaji / Revised Romanization / pinyin with
+   * tone marks), computed fully offline from bundled tables (see
+   * `utils/romanize`). Off by default; a quick toggle on the lyrics screen
+   * flips the same setting mid-song. Japanese lines holding kanji stay as
+   * written — no offline dictionary can read kanji honestly.
+   */
+  romanizedLyrics: boolean;
   /** Optional override of the FastAPI backend URL (empty = bundled default). */
   apiBase: string;
   /**

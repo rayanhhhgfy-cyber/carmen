@@ -872,3 +872,133 @@ the user's own songs.
 - iOS compile proof is the CI `ios-check` job (no Xcode here).
 - The web radio banner and the smart-shuffle dot/badge have not been
   eyeballed on a small screen yet.
+---
+
+## Phase 7 — Romanized lyrics toggle (2026-12-06)
+
+Spotless reference: `crates/core/src/romanize.rs` + `romanize_zh.tsv`
+(GPL-3.0 — already flagged to Rayyan) and `crates/core/src/lyrics.rs`
+(`romanized` / `romanized_words` on each line, Apple TTML readings
+first). Ported as pure functions, not copied code — and with the same
+honesty rules Spotless states: a wrong reading is worse than none.
+
+### What landed
+
+**The toggle, two places in both apps — off by default everywhere.**
+- Web: Settings → Lyrics → "Romanized lyrics" switch
+  (`AppSettings.romanizedLyrics`, SQLite `settings` table, absent = off)
+  plus a "Romanized" pill on the lyrics screen itself (synced and
+  plain-text views), shown only when the song has kana / hanzi / hangul
+  to romanize. iOS: Settings → Lyrics → "Romanized lyrics" toggle
+  (`settings.romanizedLyrics` in UserDefaults, default off) plus the same
+  pill at the top of the lyrics panel. Both flip the same setting
+  mid-song; the lock screen and the Live Activity keep the original
+  lines — lyrics screen only.
+- Display follows Spotless: the reading rides **under** the original
+  line (smaller, dimmer), never replacing it — so an English chorus in a
+  K-pop song is not printed twice and the original is always there to
+  sing from. Synced rows keep their line highlight and their karaoke
+  word stamps (those belong to the original words); the reading is a
+  plain sub-line. Toggle off = byte-for-byte the old render: no new
+  elements, no new lines, no changed fonts — the sub-line and the pill
+  only exist when the setting is on and the line has a reading.
+
+**The romanization itself — offline, bundled, no new dependency.**
+- Korean: Revised Romanization with the sound changes at syllable
+  boundaries, ported exactly from Spotless (`좋아해` "joahae", `한국말`
+  "hangungmal", `같이` "gachi", `사랑해요` "saranghaeyo").
+- Chinese: Hanyu Pinyin with tone marks, words read as words from
+  Spotless's phrase table (`romanizeZhPhrases.txt`, 8,733 entries —
+  `了解` "liǎo jiě", `音乐` "yīn yuè") with a longest match, falling
+  back to each character's most-common reading
+  (`romanizeZhChars.txt`, 41,923 chars from pypinyin 0.55, the same
+  source the Rust `pinyin` crate is built from). Both tables are
+  bundled text, parsed once on first use.
+- Japanese: kana → romaji, Hepburn without macrons, including the
+  loanword combos Spotless spells out (`フォ` "fo", `ティ` "ti", `ヴァ`
+  "va", `パーティー` "paatii"). **Kanji is the honest limit: a line
+  holding any kanji stays exactly as written** — a dictionary is the
+  only way to read kanji and there is no shippable offline one
+  (kuromoji/IPADIC is megabytes; a most-common-reading table would
+  misread constantly). Same rule Spotless itself applies on iOS, where
+  its `romanize-ja` feature is off. Particles read as written (`は`
+  "ha", not "wa") — telling the particle from the syllable needs a
+  parser. Cyrillic / Greek / Georgian / Armenian stay as written —
+  this port does not ship Spotless's `any_ascii` tables.
+- Web: the engine + tables live in their own dynamic-import chunk
+  (`romanize-*.js`, 631 KB / 278 KB gzip, loaded only when the setting
+  is on and the song has something to romanize) — a listener who never
+  turns it on never downloads them. iOS: the same tables ride as
+  string literals in `RomanizeData.swift` (generated from the same two
+  `.txt` files), parsed once lazily, so they ship with the app target
+  unconditionally.
+- The native route was investigated first and **rejected with
+  evidence**: `StringTransform.toLatin` (Linux toolchain's ICU, which
+  backs the same transforms) reads Japanese kanji with *Mandarin*
+  readings (`君の名は` → "jūnno míngha"), drops Korean liaison
+  (`좋아해` → "joh-ahae", `한국말` → "hangugmal") and misses Chinese
+  phrase readings (`了解` → "le jiě", `音乐` → "yīn lè"); Apple's
+  `Mandarin-Latin` transform is not even present in that ICU. The
+  table port is deterministic on both platforms instead of depending
+  on the OS's transliterator.
+
+### Files
+- Web (new): `frontend/src/utils/romanize.ts` (engine),
+  `frontend/src/utils/romanize.test.ts` (44 tests),
+  `frontend/src/utils/romanizeZhPhrases.txt`,
+  `frontend/src/utils/romanizeZhChars.txt`.
+- Web (edited): `frontend/src/types/models.ts` (`romanizedLyrics`),
+  `frontend/src/settings/store.ts` (default / key / coerce / serialize),
+  `frontend/src/pages/SettingsPage.tsx` (Lyrics-section switch),
+  `frontend/src/components/LyricsView.tsx` (chunk load, quick toggle,
+  romanized sub-lines in both views),
+  `frontend/src/components/SyncedLyrics.tsx` (`romanized` prop, row
+  sub-line).
+- iOS (new): `ios/Carmen/State/Romanize.swift` (Swift port of the same
+  engine), `ios/Carmen/State/RomanizeData.swift` (generated tables).
+- iOS (edited): `ios/Carmen/State/Settings.swift`
+  (`romanizedLyrics`), `ios/Carmen/Views/SettingsView.swift` (Lyrics
+  toggle), `ios/Carmen/Views/LyricsView.swift` (quick toggle, cached
+  readings refreshed on lyrics/setting change — never per playhead
+  tick — sub-lines in synced + plain views).
+- `server/` untouched.
+
+### Verification (2026-12-06, this build)
+- Web typecheck: PASS, 0 errors. Vitest: **515/515 passed, 36 files** —
+  session baseline 446 + 44 new (`romanize.test.ts`: all 24 of
+  Spotless's Korean vectors, kana romaji incl. sokuon / chōonpu /
+  loanwords, Chinese phrase readings, song-level Japanese/Chinese
+  detection, Latin lines skipped, kanji lines unchanged) + 25 tests in
+  2 files that arrived from concurrent work in the same tree during
+  this session (not this phase's). Production build: PASS — the
+  romanize tables are their own lazily-loaded chunk, out of the main
+  bundle.
+- iOS: `swift-format lint` exit 0 on all five touched Swift files. The
+  two new engine files carry **zero non-indentation warnings**;
+  `Settings.swift` (3), `SettingsView.swift` (10) and `LyricsView.swift`
+  (5) keep only the pre-existing LineLength warnings on lines HEAD
+  already flagged (verified line-by-line against
+  `git show HEAD:ios/Carmen/Views/LyricsView.swift`). No Xcode on this
+  VM — compile proof is the CI `ios-check` job. Stronger than lint,
+  the pure-logic files were compiled and run with the Linux Swift
+  toolchain (`swiftc -O`): **all Swift romanize vectors pass**
+  (Korean 24 + mixed, Japanese kana 9, Chinese 4, song detection,
+  song lines, script detection). The SwiftUI views themselves can only
+  be proven by that CI job.
+- Live playback proof on Rayyan's phone is NOT claimed.
+
+### Honest remainders (need Rayyan's phone / a real browser)
+- Live proof on his phone is not claimed: turn the toggle on for a
+  Korean song (full readings), a Chinese song (pinyin with tones), and
+  a Japanese song (kana lines read, kanji lines stay as written);
+  flip it mid-song from the pill; turn it off and confirm the lyrics
+  screen is exactly as before.
+- iOS compile proof is the CI `ios-check` job (no Xcode here) — the
+  views (`LyricsView`, `SettingsView`) have lint + the harness-proven
+  engine behind them, but no compile until CI.
+- Japanese coverage is kana-only by design (see above): a kanji-heavy
+  J-pop line shows no reading. A dictionary-based Japanese engine is a
+  separate, much heavier decision (megabytes of data), not a follow-up
+  fix.
+- The web pill and the iOS pill have not been eyeballed on a small
+  screen yet.

@@ -138,6 +138,7 @@ export default function SettingsPage() {
     artworkBackground,
     lockScreenLyrics,
     karaokeWords,
+    romanizedLyrics,
     smartDownload,
     smartDownloadLiked,
     smartDownloadFavPlaylists,
@@ -778,6 +779,26 @@ export default function SettingsPage() {
                 checked={karaokeWords}
                 onChange={(_, checked) => updateSettings({ karaokeWords: checked })}
                 inputProps={{ 'aria-label': 'Word-by-word karaoke' }}
+                className="shrink-0"
+              />
+            </div>
+
+            <div className="flex flex-row items-center justify-between gap-4">
+              <div className="min-w-0">
+                <p className="m-0 text-sm leading-[1.43] font-semibold">
+                  Romanized lyrics
+                </p>
+                <span className="block text-xs leading-[1.4] text-muted">
+                  Under each Japanese, Korean or Chinese line, show its
+                  Latin-script reading — romaji, Revised Romanization or
+                  pinyin. Computed on the device, no network. Japanese
+                  lines with kanji stay as written.
+                </span>
+              </div>
+              <Switch
+                checked={romanizedLyrics}
+                onChange={(_, checked) => updateSettings({ romanizedLyrics: checked })}
+                inputProps={{ 'aria-label': 'Romanized lyrics' }}
                 className="shrink-0"
               />
             </div>

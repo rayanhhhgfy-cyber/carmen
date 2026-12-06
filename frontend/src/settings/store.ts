@@ -31,6 +31,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lyricsProvider: 'auto',
   lyricsSize: 'default',
   karaokeWords: true,
+  romanizedLyrics: false,
   apiBase: '',
   playbackSourceMode: 'auto',
   lowBatteryMode: false,
@@ -59,6 +60,7 @@ const KEYS: SettingsKey[] = [
   'lyricsProvider',
   'lyricsSize',
   'karaokeWords',
+  'romanizedLyrics',
   'apiBase',
   'playbackSourceMode',
   'lowBatteryMode',
@@ -158,6 +160,7 @@ function coerce(key: SettingsKey, raw: string): AppSettings[SettingsKey] {
     case 'smartDownloadFavPlaylists':
     case 'smartDownloadAllowMetered':
     case 'podcastSponsorBlock':
+    case 'romanizedLyrics':
       // Absent = off: same opt-in rule as the original smart toggle.
       return raw === '1' || raw === 'true';
     case 'smartDownloadWifiOnly':
@@ -214,6 +217,7 @@ function serialize(key: SettingsKey, value: AppSettings[SettingsKey]): string {
     key === 'smartDownloadWifiOnly' ||
     key === 'smartDownloadAllowMetered' ||
     key === 'podcastSponsorBlock' ||
+    key === 'romanizedLyrics' ||
     key === 'karaokeWords' ||
     key === 'cinematicMode' ||
     key === 'cinematicCover'

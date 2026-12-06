@@ -114,6 +114,13 @@ interface SyncedLyricsProps {
   lines: LyricLine[];
   /** Seek the song to a line's timestamp (seconds). */
   onSeek: (seconds: number) => void;
+  /**
+   * Latin-script reading per line, parallel to `lines` — `null` where the
+   * line needs none (already Latin, or a Japanese line holding kanji).
+   * Absent entirely when the "Romanized lyrics" setting is off, in which
+   * case every row renders exactly as it always has.
+   */
+  romanized?: ReadonlyArray<string | null> | null;
 }
 
 /**
@@ -130,6 +137,7 @@ const LyricRow = memo(function LyricRow({
   textClass,
   karaoke,
   nextStartMs,
+  romanized,
 }: {
   line: LyricLine;
   active: boolean;
@@ -142,6 +150,8 @@ const LyricRow = memo(function LyricRow({
   karaoke: boolean;
   /** The next line's timestamp — the end boundary for estimated word slots. */
   nextStartMs: number | undefined;
+  /** Latin-script reading of this line, or `null` when it needs none. */
+  romanized?: string | null;
 }) {
   const handleClick = useCallback(() => onSelect(line.timeMs), [onSelect, line.timeMs]);
   // Derived once per line change, never per tick — the karaoke leaf below
@@ -192,11 +202,19 @@ const LyricRow = memo(function LyricRow({
       ) : (
         (line.text || '♪')
       )}
+      {/* Romanized reading under the original (Spotless shows it the same
+          way) — only when this line has one; otherwise the row is exactly
+          the old row, same height, same paint. */}
+      {romanized ? (
+        <span className="mt-1 block text-[0.72em] leading-[1.5] font-semibold opacity-75">
+          {romanized}
+        </span>
+      ) : null}
     </button>
   );
 });
 
-export default function SyncedLyrics({ lines, onSeek }: SyncedLyricsProps) {
+export default function SyncedLyrics({ lines, onSeek, romanized }: SyncedLyricsProps) {
   const { accentFg } = useTheme();
   const { lyricsSize, karaokeWords } = useSettings();
 
@@ -447,6 +465,7 @@ export default function SyncedLyrics({ lines, onSeek }: SyncedLyricsProps) {
                   textClass={LYRICS_TEXT[lyricsSize]}
                   karaoke={karaokeWords}
                   nextStartMs={lines[row.index + 1]?.timeMs}
+                  romanized={romanized?.[row.index] ?? null}
                 />
               </div>
             );

@@ -112,6 +112,7 @@ final class SettingsStore {
         static let adaptiveAccent = "settings.adaptiveAccent"
         static let downloadLiveActivities = "settings.downloadLiveActivities"
         static let podcastSponsorBlock = "settings.podcastSponsorBlock"
+        static let romanizedLyrics = "settings.romanizedLyrics"
     }
 
     @ObservationIgnored private let defaults: UserDefaults = .standard
@@ -124,6 +125,7 @@ final class SettingsStore {
     private var _adaptiveAccentEnabled: Bool
     private var _downloadLiveActivitiesEnabled: Bool
     private var _podcastSponsorBlock: Bool
+    private var _romanizedLyrics: Bool
 
     /// Server URL without a trailing slash; empty string means "use the default".
     var apiBase: String {
@@ -201,6 +203,20 @@ final class SettingsStore {
         }
     }
 
+    /// Romanized lyrics — under each Japanese, Korean or Chinese line, show
+    /// its Latin-script reading (romaji / Revised Romanization / pinyin
+    /// with tone marks), computed on device from bundled tables (see
+    /// `Romanize`). Off by default; the lyrics screen carries a quick
+    /// toggle for the same setting. Japanese lines holding kanji stay as
+    /// written — no offline dictionary can read kanji honestly.
+    var romanizedLyrics: Bool {
+        get { _romanizedLyrics }
+        set {
+            _romanizedLyrics = newValue
+            defaults.set(newValue, forKey: Key.romanizedLyrics)
+        }
+    }
+
     init() {
         _apiBase = defaults.string(forKey: Key.apiBase) ?? ""
         _lyricsProviderRaw = defaults.string(forKey: Key.lyricsProvider) ?? LyricsProvider.auto.rawValue
@@ -213,6 +229,8 @@ final class SettingsStore {
             defaults.object(forKey: Key.downloadLiveActivities) as? Bool ?? true
         _podcastSponsorBlock =
             defaults.object(forKey: Key.podcastSponsorBlock) as? Bool ?? false
+        _romanizedLyrics =
+            defaults.object(forKey: Key.romanizedLyrics) as? Bool ?? false
     }
 
     /// Effective base URL (trimmed, default fallback) — build a client with it.

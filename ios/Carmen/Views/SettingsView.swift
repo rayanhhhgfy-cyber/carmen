@@ -102,10 +102,13 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.menu)
                 Toggle("Synced (timed) Lyrics", isOn: $syncedLyrics)
+                Toggle("Romanized lyrics", isOn: $settings.romanizedLyrics)
             } header: {
                 Text("Lyrics")
             } footer: {
-                Text("Auto follows the backend chain: YouTube timed lyrics, then ytmusicapi, then syncedlyrics.")
+                Text(
+                    "Auto follows the backend chain: YouTube timed lyrics, then ytmusicapi, then syncedlyrics. Romanized lyrics shows the Latin-script reading under each Japanese, Korean or Chinese line — romaji, Revised Romanization or pinyin — computed on the device, no network. Japanese lines with kanji stay as written."
+                )
             }
 
             Section {
