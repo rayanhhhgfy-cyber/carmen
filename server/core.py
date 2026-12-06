@@ -1757,7 +1757,33 @@ def _visitor_data(force_refresh: bool = False) -> str:
     return fresh
 
 
-def _innertube_player(video_id: str, client: dict, visitor_data: str) -> dict:
+def _innertube_auth_headers() -> dict:
+    """
+    Cookie + fresh SAPISIDHASH Authorization from the live YouTube Music
+    session (``browser.json``), for the authenticated InnerTube retry.
+
+    Empty when the server runs unauthenticated (no ``ytm`` client or no
+    browser session) — the anonymous tier is the only option then. Only
+    the two auth keys are returned: the request keeps the InnerTube
+    client's own User-Agent so the client identity stays consistent.
+    ``ytm.headers`` recomputes the Authorization fresh on every access,
+    so there is no stale-timestamp problem.
+    """
+    try:
+        headers = (ytm.headers if ytm is not None else None) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+    auth = {}
+    for key, name in (("cookie", "Cookie"), ("authorization", "Authorization")):
+        value = headers.get(key)
+        if value:
+            auth[name] = value
+    return auth
+
+
+def _innertube_player(
+    video_id: str, client: dict, visitor_data: str, auth_headers: dict | None = None
+) -> dict:
     """POST one InnerTube ``/player`` call and return the parsed JSON."""
     context_client = {
         "clientName": client["name"],
@@ -1770,17 +1796,20 @@ def _innertube_player(video_id: str, client: dict, visitor_data: str) -> dict:
     body = json.dumps(
         {"context": {"client": context_client}, "videoId": video_id}
     ).encode()
+    headers = {
+        "Content-Type": "application/json",
+        "Origin": _INNERTUBE_ORIGIN,
+        "Referer": _INNERTUBE_ORIGIN + "/",
+        "User-Agent": client["user_agent"],
+        "X-YouTube-Client-Name": client["client_id"],
+        "X-YouTube-Client-Version": client["version"],
+    }
+    if auth_headers:
+        headers.update(auth_headers)
     req = Request(
         _INNERTUBE_BASE + "player?prettyPrint=false",
         data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Origin": _INNERTUBE_ORIGIN,
-            "Referer": _INNERTUBE_ORIGIN + "/",
-            "User-Agent": client["user_agent"],
-            "X-YouTube-Client-Name": client["client_id"],
-            "X-YouTube-Client-Version": client["version"],
-        },
+        headers=headers,
         method="POST",
     )
     with urlopen(req, timeout=10) as resp:
@@ -1832,73 +1861,106 @@ def resolve_stream_url_innertube(video_id: str, skip: set | None = None) -> Stre
     """
     skip = skip or set()
     last_error: Exception | None = None
-    for attempt in (False, True):  # second pass = after a visitorData refresh
-        visitor_data = _visitor_data(force_refresh=attempt)
-        for client in _INNERTUBE_CLIENTS:
-            label = f"innertube:{client['name'].lower()}"
-            if label in skip:
-                continue
-            try:
-                resp = _innertube_player(video_id, client, visitor_data)
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-                log.warning(
-                    "InnerTube /player failed for %s via %s: %s",
-                    video_id,
-                    client["name"],
-                    exc,
-                )
-                continue
-            status = (resp.get("playabilityStatus") or {}).get("status")
-            if status != "OK":
-                reason = (resp.get("playabilityStatus") or {}).get("reason") or status
-                last_error = ValueError(f"InnerTube {client['name']}: {reason}")
-                log.warning(
-                    "InnerTube /player not playable for %s via %s: %s",
-                    video_id,
-                    client["name"],
-                    reason,
-                )
-                continue
-            picked = _pick_innertube_audio(resp.get("streamingData") or {})
-            if picked is None:
-                last_error = ValueError(
-                    f"InnerTube {client['name']}: no direct audio format"
-                )
-                log.warning(
-                    "InnerTube %s answered OK for %s but has no direct audio format",
-                    client["name"],
-                    video_id,
-                )
-                continue
-            url, itag = picked
-            details = resp.get("videoDetails") or {}
-            try:
-                seconds = int(details.get("lengthSeconds") or 0)
-            except (TypeError, ValueError):
-                seconds = 0
-            if seconds and seconds > MAX_DURATION_SECONDS:
-                raise DurationLimitExceeded(video_id, seconds)
-            log.info(
-                "InnerTube resolved %s via %s (itag %s)",
+    saw_bot_check = False
+
+    def attempt(
+        client: dict, visitor_data: str, auth_headers: dict | None = None
+    ) -> StreamTarget | None:
+        """One InnerTube client attempt; None when it fails (logs why)."""
+        nonlocal last_error, saw_bot_check
+        label = f"innertube:{client['name'].lower()}"
+        if label in skip:
+            return None
+        authed = " (auth)" if auth_headers else ""
+        try:
+            resp = _innertube_player(video_id, client, visitor_data, auth_headers)
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            log.warning(
+                "InnerTube /player%s failed for %s via %s: %s",
+                authed,
                 video_id,
                 client["name"],
-                itag,
+                exc,
             )
-            return StreamTarget(
-                url,
-                {
-                    "User-Agent": client["user_agent"],
-                    "Origin": _INNERTUBE_ORIGIN,
-                    "Referer": _INNERTUBE_ORIGIN + "/",
-                },
-                label,
+            return None
+        status = (resp.get("playabilityStatus") or {}).get("status")
+        if status != "OK":
+            reason = (resp.get("playabilityStatus") or {}).get("reason") or status
+            if "Sign in to confirm" in str(reason):
+                saw_bot_check = True
+            last_error = ValueError(f"InnerTube {client['name']}: {reason}")
+            log.warning(
+                "InnerTube /player%s not playable for %s via %s: %s",
+                authed,
+                video_id,
+                client["name"],
+                reason,
             )
-        if attempt:
+            return None
+        picked = _pick_innertube_audio(resp.get("streamingData") or {})
+        if picked is None:
+            last_error = ValueError(
+                f"InnerTube {client['name']}: no direct audio format"
+            )
+            log.warning(
+                "InnerTube %s%s answered OK for %s but has no direct audio format",
+                client["name"],
+                authed,
+                video_id,
+            )
+            return None
+        url, itag = picked
+        details = resp.get("videoDetails") or {}
+        try:
+            seconds = int(details.get("lengthSeconds") or 0)
+        except (TypeError, ValueError):
+            seconds = 0
+        if seconds and seconds > MAX_DURATION_SECONDS:
+            raise DurationLimitExceeded(video_id, seconds)
+        log.info(
+            "InnerTube resolved %s via %s%s (itag %s)",
+            video_id,
+            client["name"],
+            " (authenticated)" if auth_headers else "",
+            itag,
+        )
+        return StreamTarget(
+            url,
+            {
+                "User-Agent": client["user_agent"],
+                "Origin": _INNERTUBE_ORIGIN,
+                "Referer": _INNERTUBE_ORIGIN + "/",
+            },
+            label,
+        )
+
+    for attempt_no in (False, True):  # second pass = after a visitorData refresh
+        visitor_data = _visitor_data(force_refresh=attempt_no)
+        for client in _INNERTUBE_CLIENTS:
+            target = attempt(client, visitor_data)
+            if target is not None:
+                return target
+        if attempt_no:
             break
         # Every client failed on the first pass: the visitorData may be
         # stale — refresh it once and retry the clients.
         log.warning("InnerTube: all clients failed for %s, refreshing visitorData", video_id)
+    # Anonymous clients all bot-checked: the error literally asks to sign
+    # in, and this server already holds a signed-in YouTube Music session
+    # (browser.json — the same one search/browse use). Retry once,
+    # authenticated, before falling through to yt-dlp.
+    auth_headers = _innertube_auth_headers()
+    if saw_bot_check and auth_headers:
+        log.warning(
+            "InnerTube: anonymous clients bot-checked for %s, retrying authenticated",
+            video_id,
+        )
+        visitor_data = _visitor_data()
+        for client in _INNERTUBE_CLIENTS:
+            target = attempt(client, visitor_data, auth_headers)
+            if target is not None:
+                return target
     raise last_error or ValueError(
         f"InnerTube could not resolve a stream URL for {video_id}"
     )
