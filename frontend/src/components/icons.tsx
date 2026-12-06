@@ -241,6 +241,13 @@ export const PodcastIcon = (props: SvgIconProps) => (
   </Solid>
 );
 
+/** Open book — used for the Audiobooks tab. */
+export const BookIcon = (props: SvgIconProps) => (
+  <Solid {...props}>
+    <path d="M12 6.5C10.5 4.9 8.4 4 6 4H4a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h2c2.4 0 4.5.9 6 2.5 1.5-1.6 3.6-2.5 6-2.5h2a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1h-2c-2.4 0-4.5.9-6 2.5ZM6 6c1.7 0 3.2.5 4 1.4V19c-.9-.7-2.3-1-4-1H5V6h1Zm12 12h-1c-1.7 0-3.1.3-4 1V7.4C13.8 6.5 15.3 6 17 6h1v12Z" />
+  </Solid>
+);
+
 /* ── navigation & chrome ─────────────────────────────────────────────── */
 
 export const HomeIcon = (props: SvgIconProps) => (

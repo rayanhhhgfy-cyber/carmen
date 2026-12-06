@@ -10,6 +10,7 @@ import SwiftUI
 struct LibraryView: View {
     @Environment(LibraryStore.self) private var library
     @Environment(DownloadsStore.self) private var downloads
+    @Environment(AudiobookStore.self) private var audiobooks
 
     @State private var showingNewPlaylist = false
     @State private var newName = ""
@@ -45,6 +46,7 @@ struct LibraryView: View {
                     favoritesSection
                     downloadsSection
                         .id("downloads")
+                    audiobooksSection
                     recentsSection
                     playlistsSection
                         .id("playlists")
@@ -140,6 +142,39 @@ struct LibraryView: View {
                 )
             } else {
                 trackRows(downloads.downloadedTracks())
+            }
+        }
+    }
+
+    private var audiobooksSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SectionHeader(title: "Audiobooks")
+            if audiobooks.saved.isEmpty {
+                EmptyState(
+                    title: "No Audiobooks",
+                    hint: "Books you save from the Podcasts tab's Audiobooks section show up here, with your place kept."
+                )
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(audiobooks.saved) { entry in
+                        NavigationLink {
+                            AudiobookDetailView(bookId: entry.id)
+                        } label: {
+                            AudiobookCardView(
+                                book: Audiobook(
+                                    id: entry.id, title: entry.title, author: entry.author,
+                                    narrator: nil, description: nil, thumbnail: entry.thumbnail,
+                                    durationSecs: nil, chapterCount: nil, language: nil, genres: [],
+                                    librivoxId: nil, librivoxURL: nil
+                                ),
+                                progress: audiobooks.cachedPage(bookId: entry.id)
+                                    .flatMap { audiobookBookProgress($0) }
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal)
+                    }
+                }
             }
         }
     }

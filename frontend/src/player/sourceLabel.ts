@@ -27,7 +27,8 @@ export type PlaybackSourceId =
   | 'relay'
   | 'direct'
   | 'custom'
-  | 'podcast';
+  | 'podcast'
+  | 'audiobook';
 
 /** The exact words the badge shows for each source. */
 export const PLAYBACK_SOURCE_LABELS: Record<PlaybackSourceId, string> = {
@@ -37,6 +38,7 @@ export const PLAYBACK_SOURCE_LABELS: Record<PlaybackSourceId, string> = {
   direct: 'YouTube Music',
   custom: 'Carmen Server',
   podcast: 'Podcast',
+  audiobook: 'Audiobook',
 };
 
 /** Host of the demo/relay server (see `api.ts`: `streamFallbackUrl`). */
@@ -68,7 +70,8 @@ export function playbackSourceForStreamUrl(url: string): PlaybackSourceId {
  * there is no source. Asset/blob (downloaded file, stream cache) are
  * local, so both read "Downloaded" — the cache file is the song on the
  * device, not a server. A podcast enclosure reads "Podcast": the audio
- * comes from the publisher's feed, not from any Carmen server.
+ * comes from the publisher's feed, not from any Carmen server — and an audiobook chapter reads
+ * "Audiobook": its file comes from archive.org, not from any Carmen server either.
  */
 export function playbackSourceForAudioSource(
   source: AudioSource | null,
@@ -82,6 +85,8 @@ export function playbackSourceForAudioSource(
       return 'direct';
     case 'podcast':
       return 'podcast';
+    case 'audiobook':
+      return 'audiobook';
     case 'stream':
       return playbackSourceForStreamUrl(source.url);
   }

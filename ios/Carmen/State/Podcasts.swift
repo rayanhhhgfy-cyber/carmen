@@ -116,6 +116,13 @@ func isPodcastVideoId(_ videoId: String) -> Bool {
     videoId.hasPrefix("PODURL:")
 }
 
+/// A direct-enclosure track: a podcast episode or an audiobook chapter.
+/// Speech never crossfades, carries no lyrics / related / motion
+/// artwork, and its progress is saved by the same 5 s saver.
+func isSpeechVideoId(_ videoId: String) -> Bool {
+    isPodcastVideoId(videoId) || isAudiobookVideoId(videoId)
+}
+
 /// Played when the playhead is past 95% or within 60 s of the end.
 func isEpisodeFinished(positionSecs: Double, durationSecs: Double?) -> Bool {
     guard let durationSecs, durationSecs > 0 else { return false }
@@ -835,6 +842,14 @@ final class PodcastStore {
 
     func isVideoEpisode(videoId: String) -> Bool {
         episodesById[videoId]?.isVideo ?? false
+    }
+
+    /// Register episodes whose ids the Player must resolve (audiobook
+    /// chapters): their enclosure URLs land in the id→URL map, exactly
+    /// like a fetched feed's episodes. The show id is their cache key.
+    func rememberEpisodes(_ episodes: [PodcastEpisode]) {
+        guard let showId = episodes.first?.showId else { return }
+        remember(episodes, feedURL: showId)
     }
 
     func isFollowed(feedURL: String) -> Bool {

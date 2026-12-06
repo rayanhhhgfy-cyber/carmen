@@ -63,7 +63,7 @@ export function localLyricsPath(videoId: string | null | undefined): string | nu
   return getLocalRecord(videoId)?.lyricsPath ?? null;
 }
 
-export type AudioSourceKind = 'asset' | 'blob' | 'stream' | 'innertube' | 'podcast';
+export type AudioSourceKind = 'asset' | 'blob' | 'stream' | 'innertube' | 'podcast' | 'audiobook';
 
 export interface AudioSource {
   url: string;

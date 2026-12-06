@@ -56,6 +56,7 @@ import {
   isPodcastTrack,
   podcastSourceFor,
 } from '../services/podcasts';
+import { audiobookSourceFor } from '../services/audiobooks';
 import { playbackSourceForAudioSource, type PlaybackSourceId } from './sourceLabel';
 import {
   pickSyncRemoteSource,
@@ -108,9 +109,14 @@ function remoteSourceFor(videoId: string): AudioSource {
   return source ?? { url: streamUrl(videoId), kind: 'stream' };
 }
 
-/** Whether a source is a live network stream (Render relay, direct InnerTube, or a podcast enclosure). */
+/** Whether a source is a live network stream (Render relay, direct InnerTube, a podcast enclosure, or an audiobook chapter file). */
 function isRemoteSource(source: AudioSource): boolean {
-  return source.kind === 'stream' || source.kind === 'innertube' || source.kind === 'podcast';
+  return (
+    source.kind === 'stream' ||
+    source.kind === 'innertube' ||
+    source.kind === 'podcast' ||
+    source.kind === 'audiobook'
+  );
 }
 
 /**
@@ -948,9 +954,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         // Podcast episodes play their enclosure straight from the
         // publisher's feed — the music ladder (`remoteSourceFor`) must
         // never see a `PODURL:` id (it would send it to `/stream`).
+        // Audiobook chapters are the same, one leg higher: their
+        // `ABOOK:` id resolves to the archive.org file with kind
+        // `'audiobook'`, so the badge reads "Audiobook".
         const primed =
           localAssetSource(track.videoId) ??
           cachedStreamSource(track.videoId) ??
+          audiobookSourceFor(track) ??
           podcastSourceFor(track) ??
           remoteSourceFor(track.videoId);
         sourceRef.current = primed;
@@ -1414,8 +1424,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // Podcast episodes play their enclosure straight from the
       // publisher's feed (see the playTrack prime above) — never the
       // music ladder, never the direct-resolve swap below (that leg is
-      // `stream`-only), and never the stream cache fill.
-      const podcast = podcastSourceFor(current);
+      // `stream`-only), and never the stream cache fill. Audiobook
+      // chapters are the same, with kind `'audiobook'` so the badge
+      // reads "Audiobook".
+      const podcast = audiobookSourceFor(current) ?? podcastSourceFor(current);
       // Remote leg: a cached direct URL first, the Render relay otherwise
       // (see `remoteSourceFor`). The direct resolve itself runs below, in
       // the background, when the relay was picked.

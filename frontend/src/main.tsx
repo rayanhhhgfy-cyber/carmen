@@ -95,6 +95,9 @@ async function bootstrap(): Promise<void> {
     // Podcast follows + resume positions into the sync cache the player
     // reads (see services/podcasts/store.ts).
     import('./services/podcasts/store').then((m) => m.hydratePodcastStore()),
+    // Saved audiobooks + finished chapters into the sync cache the
+    // Library tab and book pages read (see services/audiobooks/store.ts).
+    import('./services/audiobooks/store').then((m) => m.hydrateAudiobookStore()),
     // Battery reading for the low-battery auto mode — a device without one
     // simply keeps the mode manual (settings/battery.ts).
     startBatteryTracking(),

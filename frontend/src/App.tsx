@@ -4,6 +4,7 @@ import { HashRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'r
 import Layout from './components/Layout';
 import EpisodeProgressSaver from './components/EpisodeProgressSaver';
 import ArtistPage from './pages/ArtistPage';
+import AudiobooksPage from './pages/AudiobooksPage';
 import CollectionPage from './pages/CollectionPage';
 import DiscoverPage from './pages/DiscoverPage';
 import HomePage from './pages/HomePage';
@@ -99,6 +100,7 @@ export default function App() {
               <Route path="queue" element={<QueuePage />} />
               <Route path="library" element={<LibraryPage />} />
               <Route path="podcasts" element={<PodcastsPage />} />
+              <Route path="audiobooks" element={<AudiobooksPage />} />
               <Route path="discover" element={<DiscoverPage />} />
               <Route path="stats" element={<StatsPage />} />
               <Route path="settings" element={<SettingsPage />} />

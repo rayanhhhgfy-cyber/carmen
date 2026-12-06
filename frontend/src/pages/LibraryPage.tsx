@@ -22,6 +22,7 @@ import type { DownloadedSong } from '../types/models';
 import { cn } from '../utils/cn';
 import AlbumsSection from './library/AlbumsSection';
 import ArtistsSection from './library/ArtistsSection';
+import AudiobooksSection from './library/AudiobooksSection';
 import FavoritesSection from './library/FavoritesSection';
 import PlaylistsSection from './library/PlaylistsSection';
 import PlaylistDetailView from './library/PlaylistDetailView';
@@ -29,8 +30,8 @@ import RecentSection from './library/RecentSection';
 import SongsSection from './library/SongsSection';
 import { LibraryIcon } from './library/glyphs';
 
-/** The six Library tabs, in display order. */
-const TAB_IDS = ['songs', 'favorites', 'artists', 'albums', 'playlists', 'recent'] as const;
+/** The seven Library tabs, in display order. */
+const TAB_IDS = ['songs', 'favorites', 'artists', 'albums', 'playlists', 'recent', 'audiobooks'] as const;
 type LibraryTab = (typeof TAB_IDS)[number];
 
 const TAB_LABELS: Record<LibraryTab, string> = {
@@ -40,6 +41,7 @@ const TAB_LABELS: Record<LibraryTab, string> = {
   albums: 'Albums',
   playlists: 'Playlists',
   recent: 'Recent',
+  audiobooks: 'Audiobooks',
 };
 
 /** Session-scoped key — no DB table / setting for a view preference. */
@@ -165,6 +167,7 @@ export default function LibraryPage() {
           {tab === 'albums' && <AlbumsSection songs={downloads} loading={downloadsLoading} />}
           {tab === 'playlists' && <PlaylistsSection onOpen={setSelectedId} />}
           {tab === 'recent' && <RecentSection />}
+          {tab === 'audiobooks' && <AudiobooksSection />}
         </>
       )}
     </Container>

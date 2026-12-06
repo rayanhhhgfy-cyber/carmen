@@ -38,16 +38,27 @@ import {
 import type { PodcastEpisode } from './types';
 
 export function isPodcastTrack(track: Track | null | undefined): boolean {
-  return !!track?.videoId.startsWith('PODURL:');
+  // Direct-enclosure tracks: podcast episodes (`PODURL:`) and audiobook
+  // chapters (`ABOOK:`) alike — both play their file straight from the
+  // source, never from the music ladder. `isAudiobookTrack` (audiobooks
+  // service) is the narrower check for chapters only.
+  return (
+    !!track?.videoId.startsWith('PODURL:') || !!track?.videoId.startsWith('ABOOK:')
+  );
 }
 
 /** The enclosure URL behind a podcast Track (null for songs). */
 export function episodeAudioUrl(track: Track | null | undefined): string | null {
   if (!track) return null;
   const id = track.videoId;
-  if (!id.startsWith('PODURL:')) return null;
+  const prefix = id.startsWith('PODURL:')
+    ? 'PODURL:'
+    : id.startsWith('ABOOK:')
+      ? 'ABOOK:'
+      : null;
+  if (!prefix) return null;
   try {
-    return decodeURIComponent(id.slice('PODURL:'.length));
+    return decodeURIComponent(id.slice(prefix.length));
   } catch {
     return null;
   }

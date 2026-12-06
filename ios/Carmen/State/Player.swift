@@ -43,7 +43,7 @@ private func repeatModeSymbol(_ mode: RepeatMode) -> String {
 /// Render relay when it runs on Rayyan's Render host, the demo relay
 /// when it runs on the demo host, and a custom server otherwise.
 enum PlaybackSource: String, Sendable {
-    case downloaded, direct, render, relay, custom, podcast
+    case downloaded, direct, render, relay, custom, podcast, audiobook
 
     var label: String {
         switch self {
@@ -53,6 +53,7 @@ enum PlaybackSource: String, Sendable {
         case .relay: return "Relay Server"
         case .custom: return "Carmen Server"
         case .podcast: return "Podcast"
+        case .audiobook: return "Audiobook"
         }
     }
 
@@ -621,9 +622,10 @@ final class Player {
         persistResume()
         syncNowPlaying()
         pushLiveActivity(force: true)
-        // Episodes have no lyrics, no related station and no motion
-        // artwork — the feed already carries everything the player shows.
-        if !isPodcastVideoId(track.videoId) {
+        // Episodes and audiobook chapters have no lyrics, no related
+        // station and no motion artwork — the feed already carries
+        // everything the player shows.
+        if !isSpeechVideoId(track.videoId) {
             loadLyrics(for: track)
             loadRelated(for: track)
             resolveMotionArtwork(for: track)
@@ -692,9 +694,10 @@ final class Player {
 
         // Podcast episode: the enclosure straight from the publisher's
         // feed — no InnerTube resolve, no relay, no stream cache. The
-        // playback-source mode does not apply to it.
+        // playback-source mode does not apply to it. An audiobook
+        // chapter is the same, with the badge reading "Audiobook".
         if let episodeURL = PodcastStore.shared.enclosureURL(for: track.videoId) {
-            playbackSource = .podcast
+            playbackSource = isAudiobookVideoId(track.videoId) ? .audiobook : .podcast
             loadSponsorBlock(for: track)
             startItem(AVPlayerItem(url: episodeURL), for: track)
             return
@@ -895,10 +898,10 @@ final class Player {
         guard duration > 0, currentTime > 0 else { return }
         // Speech does not crossfade: an episode on either side of the
         // boundary advances cleanly instead.
-        if let track = current, isPodcastVideoId(track.videoId) { return }
+        if let track = current, isSpeechVideoId(track.videoId) { return }
         let remaining = duration - currentTime
         guard remaining <= seconds, remaining > 0.25 else { return }
-        guard let next = peekNextIndex(), !isPodcastVideoId(queue[next].videoId) else { return }
+        guard let next = peekNextIndex(), !isSpeechVideoId(queue[next].videoId) else { return }
         startCrossfade(to: next)
     }
 
@@ -923,7 +926,7 @@ final class Player {
     /// session resumes where it stopped. A finished episode has its
     /// progress cleared by the store, so replaying starts from the top.
     private func maybeSaveEpisodeProgress() {
-        guard let track = current, isPodcastVideoId(track.videoId), isPlaying else { return }
+        guard let track = current, isSpeechVideoId(track.videoId), isPlaying else { return }
         guard Date().timeIntervalSince(lastEpisodeProgressSave) > 5 else { return }
         lastEpisodeProgressSave = Date()
         PodcastStore.shared.saveProgress(
@@ -931,11 +934,26 @@ final class Player {
             position: currentTime,
             duration: duration > 0 ? duration : nil
         )
+        // A finished chapter must stay finished: the progress clear
+        // alone would make it look never-started (see
+        // `audiobookBookResume`). Replaying a finished chapter
+        // un-marks it, so its position is kept again.
+        if isAudiobookVideoId(track.videoId) {
+            let finished = isEpisodeFinished(
+                positionSecs: currentTime,
+                durationSecs: duration > 0 ? duration : nil
+            )
+            if finished {
+                AudiobookStore.shared.markChapterFinished(track.videoId)
+            } else if currentTime > 0 {
+                AudiobookStore.shared.unmarkChapterFinished(track.videoId)
+            }
+        }
     }
 
     /// Skip the sponsor segment the playhead is inside (once per segment).
     private func maybeSkipSponsorSegment() {
-        guard let track = current, isPodcastVideoId(track.videoId), isPlaying,
+        guard let track = current, isSpeechVideoId(track.videoId), isPlaying,
             !sponsorBlockSegments.isEmpty
         else { return }
         let index = SponsorBlock.skipAt(

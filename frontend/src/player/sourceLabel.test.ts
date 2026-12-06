@@ -69,6 +69,15 @@ describe('playbackSourceForAudioSource', () => {
     ).toBe('podcast');
   });
 
+  it('maps an audiobook chapter file to "audiobook", never to a music server', () => {
+    expect(
+      playbackSourceForAudioSource({
+        url: 'https://archive.org/download/pride_and_prejudice_librivox/prideandprejudice_01-03_austen_64kb.mp3',
+        kind: 'audiobook',
+      }),
+    ).toBe('audiobook');
+  });
+
   it('returns null when there is no source', () => {
     expect(playbackSourceForAudioSource(null)).toBeNull();
   });
@@ -112,6 +121,7 @@ describe('PLAYBACK_SOURCE_LABELS', () => {
       'direct',
       'custom',
       'podcast',
+      'audiobook',
     ];
     for (const id of ids) {
       expect(PLAYBACK_SOURCE_LABELS[id]).toBeTruthy();
@@ -123,6 +133,7 @@ describe('PLAYBACK_SOURCE_LABELS', () => {
       direct: 'YouTube Music',
       custom: 'Carmen Server',
       podcast: 'Podcast',
+      audiobook: 'Audiobook',
     });
   });
 });

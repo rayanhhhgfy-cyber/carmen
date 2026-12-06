@@ -40,38 +40,45 @@ struct PodcastsView: View {
                 Picker("Podcasts", selection: $tab) {
                     Text("Following (\(podcasts.follows.count))").tag(0)
                     Text("Search").tag(1)
+                    Text("Audiobooks").tag(2)
                 }
                 .pickerStyle(.segmented)
 
                 if tab == 0 {
                     followingSection
-                } else {
+                } else if tab == 1 {
                     searchSection
+                } else {
+                    AudiobooksView()
                 }
             }
             .padding(.vertical, 8)
         }
-        .navigationTitle("Podcasts")
+        .navigationTitle(tab == 2 ? "Audiobooks" : "Podcasts")
         .navigationBarTitleDisplayMode(.large)
         .navigationDestination(for: String.self) { feedURL in
             PodcastShowDetailView(feedURL: feedURL)
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button("Import OPML…") { showImporter = true }
-                    Button("Export OPML") { exportOpml() }
-                } label: {
-                    Label("Subscriptions", systemImage: "ellipsis.circle")
+            // The OPML menu and feed refresh belong to podcasts, not to
+            // the Audiobooks segment.
+            if tab != 2 {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button("Import OPML…") { showImporter = true }
+                        Button("Export OPML") { exportOpml() }
+                    } label: {
+                        Label("Subscriptions", systemImage: "ellipsis.circle")
+                    }
                 }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Task { await refreshFeed() }
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await refreshFeed() }
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(refreshing)
                 }
-                .disabled(refreshing)
             }
         }
         .fileImporter(

@@ -18,6 +18,7 @@ import PlayerSheet from './PlayerSheet';
 import type { SvgIconProps } from './SvgIcon';
 import { Alert, Snackbar } from './ui';
 import {
+  BookIcon,
   ChartIcon,
   HomeIcon,
   LibraryIcon,
@@ -42,6 +43,7 @@ const NAV_ITEMS: NavItem[] = [
   { label: 'Queue', path: '/queue', icon: QueueListIcon },
   { label: 'Library', path: '/library', icon: LibraryIcon },
   { label: 'Podcasts', path: '/podcasts', icon: PodcastIcon },
+  { label: 'Audiobooks', path: '/audiobooks', icon: BookIcon },
   { label: 'Stats', path: '/stats', icon: ChartIcon },
   { label: 'Settings', path: '/settings', icon: SettingsIcon },
 ];

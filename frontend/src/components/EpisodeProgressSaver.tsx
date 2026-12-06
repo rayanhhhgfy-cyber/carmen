@@ -11,13 +11,21 @@
  *   YouTube id and the setting is on (RSS episodes never do — see
  *   `services/podcasts/sponsorblock.ts` — so this is dormant for them).
  *
- * Songs are untouched: this only ever runs for `PODURL:` tracks.
+ * Songs are untouched: this only ever runs for `PODURL:` tracks — and
+ * for `ABOOK:` audiobook chapters, whose finish is additionally
+ * recorded in the audiobook store (see below): the progress clear
+ * alone cannot tell a finished chapter from a never-started one.
  */
 
 import { useEffect, useRef } from 'react';
 
 import { usePlayhead, usePlayer } from '../player/PlayerContext';
 import { useSettings } from '../settings/store';
+import {
+  isAudiobookTrack,
+  markChapterFinished,
+  unmarkChapterFinished,
+} from '../services/audiobooks';
 import {
   clearEpisodeProgress,
   fetchSegments,
@@ -99,7 +107,11 @@ export default function EpisodeProgressSaver() {
     lastSavedAtRef.current = now;
     if (isEpisodeFinished(currentTime, duration || current.durationSeconds)) {
       void clearEpisodeProgress(episodeId);
+      // A finished chapter must stay finished: the progress clear
+      // alone would make it look never-started (see `bookResume`).
+      if (isAudiobookTrack(current)) void markChapterFinished(episodeId);
     } else if (currentTime > 0) {
+      if (isAudiobookTrack(current)) void unmarkChapterFinished(episodeId);
       void saveEpisodeProgress({
         episodeId,
         positionSecs: currentTime,
@@ -119,6 +131,7 @@ export default function EpisodeProgressSaver() {
       if (!latest || latest.episodeId !== episodeId || latest.position <= 0) return;
       if (isEpisodeFinished(latest.position, latest.duration)) {
         void clearEpisodeProgress(episodeId);
+        if (episodeId.startsWith('ABOOK:')) void markChapterFinished(episodeId);
       } else {
         void saveEpisodeProgress({
           episodeId,
