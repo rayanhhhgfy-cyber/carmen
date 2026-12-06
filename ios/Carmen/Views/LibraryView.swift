@@ -22,6 +22,17 @@ struct LibraryView: View {
     @State private var deleteTarget: LocalPlaylist?
     @State private var openedPlaylist: LocalPlaylist?
     @State private var tracksSheet: TracksSheetItem?
+    // Phase 8 — folders, pins, import.
+    @State private var showingNewFolder = false
+    @State private var newFolderName = ""
+    @State private var showingFolderRename = false
+    @State private var folderRenameTarget: LibraryFolder?
+    @State private var folderRenameText = ""
+    @State private var showingDeleteFolder = false
+    @State private var deleteFolderTarget: LibraryFolder?
+    @State private var collapsedFolders: Set<UUID> = []
+    @State private var showingImport = false
+    @State private var showingPinFull = false
 
     var body: some View {
         ScrollView {
@@ -80,6 +91,11 @@ struct LibraryView: View {
         .sheet(item: $openedPlaylist) { playlist in
             LocalPlaylistSheet(playlist: playlist)
         }
+        .sheet(isPresented: $showingImport) {
+            ImportSheet(onOpenPlaylist: { id in
+                openedPlaylist = library.playlist(id: id)
+            })
+        }
         .sheet(isPresented: $showingSettings) {
             NavigationStack { SettingsView() }
         }
@@ -112,6 +128,52 @@ struct LibraryView: View {
             Button("Cancel", role: .cancel) {}
         } message: { playlist in
             Text("“\(playlist.name)” and its songs will be removed.")
+        }
+        .alert("New Folder", isPresented: $showingNewFolder) {
+            TextField("Name", text: $newFolderName)
+            Button("Create") {
+                let trimmed =
+                    newFolderName
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                library.createFolder(named: trimmed)
+                newFolderName = ""
+            }
+            Button("Cancel", role: .cancel) { newFolderName = "" }
+        }
+        .alert(
+            "Rename Folder",
+            isPresented: $showingFolderRename,
+            presenting: folderRenameTarget
+        ) { folder in
+            TextField("Name", text: $folderRenameText)
+            Button("Rename") {
+                let trimmed =
+                    folderRenameText
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                library.renameFolder(id: folder.id, to: trimmed)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { folder in
+            Text("Renaming “\(folder.name)”.")
+        }
+        .confirmationDialog(
+            "Delete Folder?",
+            isPresented: $showingDeleteFolder,
+            presenting: deleteFolderTarget
+        ) { folder in
+            Button("Delete Folder", role: .destructive) {
+                library.deleteFolder(id: folder.id)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { folder in
+            Text("“\(folder.name)” will be removed. Playlists stay in the library.")
+        }
+        .alert("Pin limit reached", isPresented: $showingPinFull) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Unpin one first — the limit is \(LibraryStore.maxPins) playlists.")
         }
     }
 
@@ -192,41 +254,200 @@ struct LibraryView: View {
         }
     }
 
+    /// Hint shown in an empty folder.
+    private static let emptyFolderHint =
+        "Empty — move a playlist here from its actions menu."
+
+    /// Playlists in three bands, in order: pinned (pin order), then each
+    /// folder's playlists, then everything at the root. A pinned playlist
+    /// never shows twice — it lives in the pinned band only.
     private var playlistsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader(title: "Playlists")
+            HStack(spacing: 12) {
+                SectionHeader(title: "Playlists")
+                Button {
+                    showingNewFolder = true
+                } label: {
+                    Label("New Folder", systemImage: "folder.badge.plus")
+                        .font(.subheadline.weight(.semibold))
+                }
+                Button {
+                    showingImport = true
+                } label: {
+                    Label("Import", systemImage: "square.and.arrow.down")
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            .padding(.trailing)
             if library.playlists.isEmpty {
-                EmptyState(title: "No Playlists", hint: "Tap + to make one.")
+                EmptyState(
+                    title: "No Playlists",
+                    hint: "Tap + to make one, or Import to bring one in from "
+                        + "a link or a Spotify export."
+                )
             } else {
-                VStack(spacing: 2) {
-                    ForEach(library.playlists) { playlist in
-                        Button {
-                            openedPlaylist = playlist
-                        } label: {
-                            PlaylistRow(playlist: playlist)
+                if !library.pinnedPlaylists.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "pin.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Color.carmen)
+                        Text("Pinned")
+                            .font(.title3.weight(.bold))
+                    }
+                    .padding(.horizontal)
+                    playlistRows(library.pinnedPlaylists)
+                }
+                ForEach(library.folders) { folder in
+                    let lists = library.playlistsInFolder(folder.id)
+                    DisclosureGroup(
+                        isExpanded: folderExpandedBinding(folder.id)
+                    ) {
+                        if lists.isEmpty {
+                            Text(Self.emptyFolderHint)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal)
+                                .padding(.vertical, 4)
+                        } else {
+                            playlistRows(lists)
                         }
-                        .buttonStyle(.plain)
-                        .padding(.horizontal)
-                        .padding(.vertical, 6)
-                        .contextMenu {
-                            Button {
-                                renameText = playlist.name
-                                renameTarget = playlist
-                                showingRename = true
-                            } label: {
-                                Label("Rename", systemImage: "pencil")
-                            }
-                            Divider()
-                            Button(role: .destructive) {
-                                deleteTarget = playlist
-                                showingDelete = true
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder.fill")
+                                .foregroundStyle(Color.carmen)
+                            Text(folder.name)
+                                .font(.headline)
+                            Text("\(lists.count)")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal)
+                    .contextMenu {
+                        Button {
+                            folderRenameText = folder.name
+                            folderRenameTarget = folder
+                            showingFolderRename = true
+                        } label: {
+                            Label("Rename", systemImage: "pencil")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            deleteFolderTarget = folder
+                            showingDeleteFolder = true
+                        } label: {
+                            Label("Delete Folder", systemImage: "trash")
                         }
                     }
                 }
+                let unfiled = library.unfiledPlaylists
+                if !unfiled.isEmpty {
+                    if hasLibraryGroups {
+                        Text("All Playlists")
+                            .font(.title3.weight(.bold))
+                            .padding(.horizontal)
+                    }
+                    playlistRows(unfiled)
+                }
             }
+        }
+    }
+
+    /// True when the Library has a pinned band or folders, so the root list
+    /// earns its "All Playlists" heading instead of standing alone.
+    private var hasLibraryGroups: Bool {
+        !library.pinnedPlaylists.isEmpty || !library.folders.isEmpty
+    }
+
+    private func folderExpandedBinding(_ id: UUID) -> Binding<Bool> {
+        Binding(
+            get: { !collapsedFolders.contains(id) },
+            set: { expanded in
+                if expanded {
+                    collapsedFolders.remove(id)
+                } else {
+                    collapsedFolders.insert(id)
+                }
+            }
+        )
+    }
+
+    private func pinLabel(_ playlist: LocalPlaylist) -> String {
+        library.isPinned(playlist.id) ? "Unpin" : "Pin to Top"
+    }
+
+    private func playlistRows(_ lists: [LocalPlaylist]) -> some View {
+        VStack(spacing: 2) {
+            ForEach(lists) { playlist in
+                Button {
+                    openedPlaylist = playlist
+                } label: {
+                    PlaylistRow(
+                        playlist: playlist,
+                        pinned: library.isPinned(playlist.id)
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .contextMenu {
+                    Button {
+                        togglePin(playlist)
+                    } label: {
+                        Label(pinLabel(playlist), systemImage: "pin")
+                    }
+                    Menu("Move to Folder") {
+                        ForEach(library.folders) { folder in
+                            Button {
+                                library.movePlaylist(
+                                    id: playlist.id,
+                                    toFolder: folder.id
+                                )
+                            } label: {
+                                Label(
+                                    folder.name,
+                                    systemImage: "folder"
+                                )
+                            }
+                        }
+                        if playlist.folderId != nil {
+                            Button {
+                                library.movePlaylist(
+                                    id: playlist.id,
+                                    toFolder: nil
+                                )
+                            } label: {
+                                Label(
+                                    "Remove from Folder",
+                                    systemImage: "folder"
+                                )
+                            }
+                        }
+                    }
+                    Button {
+                        renameText = playlist.name
+                        renameTarget = playlist
+                        showingRename = true
+                    } label: {
+                        Label("Rename", systemImage: "pencil")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        deleteTarget = playlist
+                        showingDelete = true
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                }
+            }
+        }
+    }
+
+    private func togglePin(_ playlist: LocalPlaylist) {
+        if library.isPinned(playlist.id) {
+            library.unpinPlaylist(id: playlist.id)
+        } else if !library.pinPlaylist(id: playlist.id) {
+            showingPinFull = true
         }
     }
 
@@ -291,6 +512,7 @@ private struct TracksSheetItem: Identifiable {
 /// One playlist row in the Library list.
 private struct PlaylistRow: View {
     let playlist: LocalPlaylist
+    var pinned: Bool = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -302,9 +524,16 @@ private struct PlaylistRow: View {
             )
             .frame(width: 44, height: 44)
             VStack(alignment: .leading, spacing: 2) {
-                Text(playlist.name)
-                    .font(.body)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(playlist.name)
+                        .font(.body)
+                        .lineLimit(1)
+                    if pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.carmen)
+                    }
+                }
                 Text("\(playlist.tracks.count) songs")
                     .font(.footnote)
                     .foregroundStyle(.secondary)

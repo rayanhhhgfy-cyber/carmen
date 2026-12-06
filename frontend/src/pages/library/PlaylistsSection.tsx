@@ -29,11 +29,35 @@ import {
   listPlaylists,
   renamePlaylist,
 } from '../../db/repos/playlists';
-import type { Playlist } from '../../types/models';
+import {
+  createFolder,
+  deleteFolder,
+  isPinned,
+  listFolderMembership,
+  listFolderPlaylists,
+  listFolders,
+  listPins,
+  movePlaylistToFolder,
+  pinPlaylist,
+  renameFolder,
+  unpinPlaylist,
+} from '../../db/repos/libraryFolders';
+import type { LibraryFolder, Playlist } from '../../types/models';
+import { MAX_PLAYLIST_PINS } from '../../types/models';
 import { cdnArtwork } from '../../utils/track';
 import { ConfirmDialog, EmptyHint, PageSummary, PlaylistFormDialog } from './common';
 import SpotifyImportDialog, { SpotifyMark } from './SpotifyImportDialog';
-import { Artwork, EditIcon, MoreVertIcon, MusicNoteIcon, PlusIcon, TrashIcon } from './glyphs';
+import SpotifyExportDialog from './SpotifyExportDialog';
+import {
+  Artwork,
+  EditIcon,
+  FolderIcon,
+  MoreVertIcon,
+  MusicNoteIcon,
+  PlusIcon,
+  PushPinIcon,
+  TrashIcon,
+} from './glyphs';
 
 interface PlaylistsSectionProps {
   /** Called with the playlist id — the parent opens the detail view. */
@@ -43,6 +67,12 @@ interface PlaylistsSectionProps {
 interface FormTarget {
   mode: 'create' | 'rename';
   playlist: Playlist | null;
+}
+
+/** Create / rename target for a folder (the same form dialog, name-only). */
+interface FolderFormTarget {
+  mode: 'create' | 'rename';
+  folder: LibraryFolder | null;
 }
 
 /** A parsed backup awaiting the restore confirmation, with its counts. */
@@ -75,6 +105,25 @@ export default function PlaylistsSection({ onOpen }: PlaylistsSectionProps) {
   const [deleteFor, setDeleteFor] = useState<Playlist | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [spotifyOpen, setSpotifyOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  // Phase 8 — folders + pins. `pinnedIds` is the pin order; `membership`
+  // maps playlist id → folder id (absent = at the root).
+  const [folders, setFolders] = useState<LibraryFolder[]>([]);
+  const [folderPlaylists, setFolderPlaylists] = useState<Record<number, number[]>>({});
+  const [membership, setMembership] = useState<Map<number, number>>(new Map());
+  const [pinnedIds, setPinnedIds] = useState<number[]>([]);
+  const [collapsedFolders, setCollapsedFolders] = useState<Set<number>>(new Set());
+  const [folderMenu, setFolderMenu] = useState<{
+    anchor: HTMLElement;
+    folder: LibraryFolder;
+  } | null>(null);
+  const [folderForm, setFolderForm] = useState<FolderFormTarget | null>(null);
+  const [deleteFolderFor, setDeleteFolderFor] = useState<LibraryFolder | null>(null);
+  const [deletingFolder, setDeletingFolder] = useState(false);
+  const [moveMenu, setMoveMenu] = useState<{
+    anchor: HTMLElement;
+    playlist: Playlist;
+  } | null>(null);
   const [addingLocal, setAddingLocal] = useState(false);
   const [pendingRestore, setPendingRestore] = useState<PendingRestore | null>(null);
   const [restoring, setRestoring] = useState(false);
@@ -89,6 +138,24 @@ export default function PlaylistsSection({ onOpen }: PlaylistsSectionProps) {
   const load = useCallback(async () => {
     const lists = await listPlaylists();
     setPlaylists(lists);
+
+    // Folders, membership and pins ride along so the sections below render
+    // from one load pass.
+    const [folderList, membershipMap, pins] = await Promise.all([
+      listFolders(),
+      listFolderMembership(),
+      listPins(),
+    ]);
+    setFolders(folderList);
+    setMembership(membershipMap);
+    setPinnedIds(pins.map((pin) => pin.playlistId));
+    const perFolder: Record<number, number[]> = {};
+    await Promise.all(
+      folderList.map(async (folder) => {
+        perFolder[folder.id] = await listFolderPlaylists(folder.id);
+      }),
+    );
+    setFolderPlaylists(perFolder);
 
     const entries: [number, string | null, string[]][] = await Promise.all(
       lists.map(async (playlist): Promise<[number, string | null, string[]]> => {
@@ -233,7 +300,158 @@ export default function PlaylistsSection({ onOpen }: PlaylistsSectionProps) {
     }
   };
 
+  /* ── folders + pins (Phase 8) ────────────────────────────────────────── */
+
+  const handleCreateFolder = async (name: string) => {
+    await createFolder(name);
+    await load();
+  };
+
+  const handleRenameFolder = async (name: string) => {
+    if (!folderForm?.folder) return;
+    await renameFolder(folderForm.folder.id, name);
+    await load();
+  };
+
+  const handleDeleteFolder = async () => {
+    if (!deleteFolderFor || deletingFolder) return;
+    setDeletingFolder(true);
+    try {
+      await deleteFolder(deleteFolderFor.id);
+      setDeleteFolderFor(null);
+      await load();
+    } finally {
+      setDeletingFolder(false);
+    }
+  };
+
+  const handleTogglePin = async (playlist: Playlist) => {
+    const pinned = await isPinned(playlist.id);
+    if (pinned) {
+      await unpinPlaylist(playlist.id);
+    } else if (!(await pinPlaylist(playlist.id))) {
+      notify('info', `You can pin up to ${MAX_PLAYLIST_PINS} playlists — unpin one first.`);
+      return;
+    }
+    await load();
+  };
+
+  const handleMoveToFolder = async (playlist: Playlist, folderId: number | null) => {
+    await movePlaylistToFolder(playlist.id, folderId);
+    await load();
+  };
+
+  const toggleFolderCollapsed = (folderId: number) => {
+    setCollapsedFolders((current) => {
+      const next = new Set(current);
+      if (next.has(folderId)) next.delete(folderId);
+      else next.add(folderId);
+      return next;
+    });
+  };
+
   const empty = !loading && playlists.length === 0;
+
+  // Phase 8 — the three Library bands, in order: pinned (pin order),
+  // then each folder's playlists, then everything at the root. A playlist
+  // in a folder or pinned still renders from the same card below.
+  const byId = new Map(playlists.map((playlist) => [playlist.id, playlist]));
+  const pinned = pinnedIds
+    .map((id) => byId.get(id))
+    .filter((playlist): playlist is Playlist => playlist !== undefined);
+  const pinnedSet = new Set(pinnedIds);
+  const unfiled = playlists.filter(
+    (playlist) => !membership.has(playlist.id) && !pinnedSet.has(playlist.id),
+  );
+  const folderLists = (folder: LibraryFolder): Playlist[] =>
+    (folderPlaylists[folder.id] ?? [])
+      .map((id) => byId.get(id))
+      .filter((playlist): playlist is Playlist => playlist !== undefined)
+      .filter((playlist) => !pinnedSet.has(playlist.id));
+
+  /** One playlist card — shared by the pinned, folder and root grids. */
+  const renderPlaylistCard = (playlist: Playlist) => {
+    // Same rule as the detail view's button: every track saved (catalogue
+    // flag or a just-finished session job), and never for an empty playlist
+    // or one whose tracks failed to load.
+    const ids = trackIds[playlist.id];
+    const fullyDownloaded = Boolean(
+      ids &&
+        ids.length > 0 &&
+        ids.every((id) => flags.downloaded.has(id) || jobs[id]?.status === 'done'),
+    );
+    const isPinnedPlaylist = pinnedSet.has(playlist.id);
+    return (
+      <div key={playlist.id} className="relative">
+        <button
+          type="button"
+          onClick={() => onOpen(playlist.id)}
+          className={
+            // No automatic minimum: a long playlist name clips +
+            // scrolls inside the cell instead of inflating the card.
+            // The stretch must be explicit: WebKit's UA sheet pins
+            // align-items: flex-start on <button> (older macOS
+            // WKWebView would size the text cell to the whole name).
+            'm-0 flex w-full min-w-0 cursor-pointer flex-col items-stretch gap-2 border-0 bg-transparent p-0 text-left hover:[&_.playlist-art]:[transform:scale(1.03)]'
+          }
+        >
+          <Artwork
+            className="playlist-art"
+            src={covers[playlist.id] ?? null}
+            alt=""
+            icon={MusicNoteIcon}
+            iconSize={44}
+            style={{
+              width: '100%',
+              aspectRatio: '1 / 1',
+              borderRadius: 28,
+              boxShadow: 'var(--shadow-elev-1)',
+              transition: 'transform 220ms ease',
+            }}
+          />
+          <div className="w-full min-w-0">
+            <MarqueeText text={playlist.name} variant="body2" sx={{ fontWeight: 600 }} />
+            <span className="block text-xs leading-[1.4] text-muted">
+              {playlist.trackCount} song{playlist.trackCount === 1 ? '' : 's'}
+            </span>
+            {isPinnedPlaylist && (
+              <span className="flex items-center gap-1 text-xs leading-[1.4] font-semibold text-accent">
+                <PushPinIcon sx={{ fontSize: 13 }} />
+                Pinned
+              </span>
+            )}
+            {fullyDownloaded && (
+              <span className="block text-xs leading-[1.4] font-semibold text-accent">
+                Downloaded
+              </span>
+            )}
+          </div>
+        </button>
+
+        {/* The kit Tooltip wraps its child in a `relative` span, so the
+            absolute anchoring moves onto an outer span (MUI's Tooltip
+            added no DOM node, and the button overlays the card corner). */}
+        <span className="absolute right-[6px] top-[6px]">
+          <Tooltip title="Playlist actions" placement="top">
+            <IconButton
+              size="small"
+              aria-label={`Actions for ${playlist.name}`}
+              onClick={(event) => setMenu({ anchor: event.currentTarget, playlist })}
+              className="h-[30px] w-[30px] bg-[rgba(0,0,0,0.45)] !p-0 !text-white hover:!bg-[rgba(0,0,0,0.65)]"
+            >
+              <MoreVertIcon sx={{ fontSize: 18 }} />
+            </IconButton>
+          </Tooltip>
+        </span>
+      </div>
+    );
+  };
+
+  const renderPlaylistGrid = (lists: Playlist[]) => (
+    <div className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-4">
+      {lists.map((playlist) => renderPlaylistCard(playlist))}
+    </div>
+  );
 
   return (
     <section>
@@ -270,6 +488,22 @@ export default function PlaylistsSection({ onOpen }: PlaylistsSectionProps) {
             >
               New playlist
             </Button>
+            <Button
+              variant="text"
+              className="border border-accent/50"
+              startIcon={<FolderIcon />}
+              onClick={() => setFolderForm({ mode: 'create', folder: null })}
+            >
+              New folder
+            </Button>
+            <Button
+              variant="text"
+              className="border border-accent/50"
+              startIcon={<SpotifyMark size={18} />}
+              onClick={() => setExportOpen(true)}
+            >
+              Spotify export
+            </Button>
           </>
         }
       >
@@ -305,76 +539,69 @@ export default function PlaylistsSection({ onOpen }: PlaylistsSectionProps) {
           hint="Create one to group songs from your downloads, favorites or the web."
         />
       ) : (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-4">
-          {playlists.map((playlist) => {
-            // Same rule as the detail view's button: every track saved
-            // (catalogue flag or a just-finished session job), and never
-            // for an empty playlist or one whose tracks failed to load.
-            const ids = trackIds[playlist.id];
-            const fullyDownloaded = Boolean(
-              ids &&
-                ids.length > 0 &&
-                ids.every((id) => flags.downloaded.has(id) || jobs[id]?.status === 'done'),
-            );
-            return (
-            <div key={playlist.id} className="relative">
-              <button
-                type="button"
-                onClick={() => onOpen(playlist.id)}
-                className={
-                  // No automatic minimum: a long playlist name clips +
-                  // scrolls inside the cell instead of inflating the card.
-                  // The stretch must be explicit: WebKit's UA sheet pins
-                  // align-items: flex-start on <button> (older macOS
-                  // WKWebView would size the text cell to the whole name).
-                  'm-0 flex w-full min-w-0 cursor-pointer flex-col items-stretch gap-2 border-0 bg-transparent p-0 text-left hover:[&_.playlist-art]:[transform:scale(1.03)]'
-                }
-              >
-                <Artwork
-                  className="playlist-art"
-                  src={covers[playlist.id] ?? null}
-                  alt=""
-                  icon={MusicNoteIcon}
-                  iconSize={44}
-                  style={{
-                    width: '100%',
-                    aspectRatio: '1 / 1',
-                    borderRadius: 28,
-                    boxShadow: 'var(--shadow-elev-1)',
-                    transition: 'transform 220ms ease',
-                  }}
-                />
-                <div className="w-full min-w-0">
-                  <MarqueeText text={playlist.name} variant="body2" sx={{ fontWeight: 600 }} />
-                  <span className="block text-xs leading-[1.4] text-muted">
-                    {playlist.trackCount} song{playlist.trackCount === 1 ? '' : 's'}
-                  </span>
-                  {fullyDownloaded && (
-                    <span className="block text-xs leading-[1.4] font-semibold text-accent">
-                      Downloaded
-                    </span>
-                  )}
-                </div>
-              </button>
+        <div className="flex flex-col gap-6">
+          {pinned.length > 0 && (
+            <section aria-label="Pinned playlists">
+              <h3 className="m-0 mb-2 flex items-center gap-1.5 text-sm font-semibold">
+                <PushPinIcon sx={{ fontSize: 16 }} />
+                Pinned
+              </h3>
+              {renderPlaylistGrid(pinned)}
+            </section>
+          )}
 
-              {/* The kit Tooltip wraps its child in a `relative` span, so the
-                  absolute anchoring moves onto an outer span (MUI's Tooltip
-                  added no DOM node, and the button overlays the card corner). */}
-              <span className="absolute right-[6px] top-[6px]">
-                <Tooltip title="Playlist actions" placement="top">
-                  <IconButton
-                    size="small"
-                    aria-label={`Actions for ${playlist.name}`}
-                    onClick={(event) => setMenu({ anchor: event.currentTarget, playlist })}
-                    className="h-[30px] w-[30px] bg-[rgba(0,0,0,0.45)] !p-0 !text-white hover:!bg-[rgba(0,0,0,0.65)]"
+          {folders.map((folder) => {
+            const lists = folderLists(folder);
+            const collapsed = collapsedFolders.has(folder.id);
+            return (
+              <section key={folder.id} aria-label={`Folder ${folder.name}`}>
+                <div className="mb-2 flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => toggleFolderCollapsed(folder.id)}
+                    aria-expanded={!collapsed}
+                    className="flex min-w-0 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
                   >
-                    <MoreVertIcon sx={{ fontSize: 18 }} />
-                  </IconButton>
-                </Tooltip>
-              </span>
-            </div>
+                    <FolderIcon sx={{ fontSize: 18 }} />
+                    <span className="truncate text-sm font-semibold">{folder.name}</span>
+                    <span className="text-xs text-muted">
+                      {lists.length} playlist{lists.length === 1 ? '' : 's'}
+                    </span>
+                  </button>
+                  <span className="ml-auto">
+                    <Tooltip title="Folder actions" placement="top">
+                      <IconButton
+                        size="small"
+                        aria-label={`Actions for folder ${folder.name}`}
+                        onClick={(event) =>
+                          setFolderMenu({ anchor: event.currentTarget, folder })
+                        }
+                      >
+                        <MoreVertIcon sx={{ fontSize: 18 }} />
+                      </IconButton>
+                    </Tooltip>
+                  </span>
+                </div>
+                {!collapsed &&
+                  (lists.length > 0 ? (
+                    renderPlaylistGrid(lists)
+                  ) : (
+                    <p className="m-0 text-xs text-muted">
+                      Empty — move a playlist here from its actions menu.
+                    </p>
+                  ))}
+              </section>
             );
           })}
+
+          {unfiled.length > 0 && (
+            <section aria-label="All playlists">
+              {(pinned.length > 0 || folders.length > 0) && (
+                <h3 className="m-0 mb-2 text-sm font-semibold">All playlists</h3>
+              )}
+              {renderPlaylistGrid(unfiled)}
+            </section>
+          )}
         </div>
       )}
 
@@ -385,6 +612,24 @@ export default function PlaylistsSection({ onOpen }: PlaylistsSectionProps) {
         open={Boolean(menu)}
         onClose={() => setMenu(null)}
       >
+        <MenuItem
+          onClick={() => {
+            if (menu) void handleTogglePin(menu.playlist);
+            setMenu(null);
+          }}
+        >
+          <PushPinIcon fontSize="small" />
+          {menu && pinnedSet.has(menu.playlist.id) ? 'Unpin' : 'Pin to top'}
+        </MenuItem>
+        <MenuItem
+          onClick={() => {
+            if (menu) setMoveMenu({ anchor: menu.anchor, playlist: menu.playlist });
+            setMenu(null);
+          }}
+        >
+          <FolderIcon fontSize="small" />
+          Move to folder…
+        </MenuItem>
         <MenuItem
           onClick={() => {
             if (menu) setForm({ mode: 'rename', playlist: menu.playlist });
@@ -405,6 +650,63 @@ export default function PlaylistsSection({ onOpen }: PlaylistsSectionProps) {
         </MenuItem>
       </Menu>
 
+      {/* Folder picker for "Move to folder…" — a second menu, since the kit
+          Menu has no submenus. */}
+      <Menu
+        anchorEl={moveMenu?.anchor ?? null}
+        open={Boolean(moveMenu)}
+        onClose={() => setMoveMenu(null)}
+      >
+        {folders.map((folder) => (
+          <MenuItem
+            key={folder.id}
+            onClick={() => {
+              if (moveMenu) void handleMoveToFolder(moveMenu.playlist, folder.id);
+              setMoveMenu(null);
+            }}
+          >
+            <FolderIcon fontSize="small" />
+            {folder.name}
+            {moveMenu && membership.get(moveMenu.playlist.id) === folder.id ? ' ✓' : ''}
+          </MenuItem>
+        ))}
+        <MenuItem
+          onClick={() => {
+            if (moveMenu) void handleMoveToFolder(moveMenu.playlist, null);
+            setMoveMenu(null);
+          }}
+        >
+          <MusicNoteIcon fontSize="small" />
+          Remove from folder
+        </MenuItem>
+      </Menu>
+
+      <Menu
+        anchorEl={folderMenu?.anchor ?? null}
+        open={Boolean(folderMenu)}
+        onClose={() => setFolderMenu(null)}
+      >
+        <MenuItem
+          onClick={() => {
+            if (folderMenu)
+              setFolderForm({ mode: 'rename', folder: folderMenu.folder });
+            setFolderMenu(null);
+          }}
+        >
+          <EditIcon fontSize="small" />
+          Rename folder
+        </MenuItem>
+        <MenuItem
+          onClick={() => {
+            if (folderMenu) setDeleteFolderFor(folderMenu.folder);
+            setFolderMenu(null);
+          }}
+        >
+          <TrashIcon fontSize="small" />
+          Delete folder
+        </MenuItem>
+      </Menu>
+
       <PlaylistFormDialog
         open={Boolean(form)}
         mode={form?.mode ?? 'create'}
@@ -412,6 +714,27 @@ export default function PlaylistsSection({ onOpen }: PlaylistsSectionProps) {
         initialDescription={form?.playlist?.description ?? ''}
         onSubmit={form?.mode === 'rename' ? handleRename : handleCreate}
         onClose={() => setForm(null)}
+      />
+
+      {/* Folders reuse the playlist form — `rename` is name-only, and the
+          description is ignored on create. */}
+      <PlaylistFormDialog
+        open={Boolean(folderForm)}
+        mode={folderForm?.mode ?? 'create'}
+        initialName={folderForm?.folder?.name ?? ''}
+        onSubmit={
+          folderForm?.mode === 'rename' ? handleRenameFolder : handleCreateFolder
+        }
+        onClose={() => setFolderForm(null)}
+      />
+
+      <ConfirmDialog
+        open={deleteFolderFor !== null}
+        title="Delete folder?"
+        message={`“${deleteFolderFor?.name ?? ''}” will be removed, but its playlists stay in your library — they move back to the main list.`}
+        busy={deletingFolder}
+        onConfirm={() => void handleDeleteFolder()}
+        onClose={() => setDeleteFolderFor(null)}
       />
 
       <ConfirmDialog
@@ -437,6 +760,13 @@ export default function PlaylistsSection({ onOpen }: PlaylistsSectionProps) {
         open={spotifyOpen}
         onClose={() => setSpotifyOpen(false)}
         onOpenPlaylist={onOpen}
+      />
+
+      <SpotifyExportDialog
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        onOpenPlaylist={onOpen}
+        onImported={() => void load()}
       />
 
       {/* Hidden pickers: local audio files + the backup JSON. The input

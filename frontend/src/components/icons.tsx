@@ -523,6 +523,22 @@ export const HistoryIcon = (props: SvgIconProps) => (
   </Solid>
 );
 
+/* ── library folders + pins (Phase 8) ────────────────────────────────────
+ * Heroicons ships no folder / pin, so these keep the Material equivalents
+ * the file already uses for the same gaps (sort, edit, playlist-add). */
+
+export const FolderIcon = (props: SvgIconProps) => (
+  <Solid {...props}>
+    <path d="M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
+  </Solid>
+);
+
+export const PushPinIcon = (props: SvgIconProps) => (
+  <Solid {...props}>
+    <path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z" />
+  </Solid>
+);
+
 /** Artist (person) — "Go to artist". */
 export const UserIcon = (props: SvgIconProps) => (
   <Solid {...props}>

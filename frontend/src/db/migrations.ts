@@ -103,6 +103,36 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE playback_state ADD COLUMN radio_seed_json TEXT;
     `,
   },
+  {
+    version: 3,
+    name: 'library folders + playlist pins',
+    sql: `
+      CREATE TABLE library_folders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      -- Which folder a playlist sits in, and where. Not listed = at the root.
+      -- Mirrors Spotless's lib_folder_items (one level: no parent folder).
+      CREATE TABLE playlist_folder_items (
+        playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
+        folder_id INTEGER NOT NULL REFERENCES library_folders(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX idx_pfi_folder ON playlist_folder_items(folder_id, position);
+
+      -- Pinned playlists, in pin order. Mirrors Spotless's lib_pins
+      -- (playlists only — see models.ts); the cap lives in the repo.
+      CREATE TABLE library_pins (
+        playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL DEFAULT 0,
+        pinned_at INTEGER NOT NULL
+      );
+    `,
+  },
 ];
 
 /**

@@ -1002,3 +1002,130 @@ honesty rules Spotless states: a wrong reading is worse than none.
   fix.
 - The web pill and the iOS pill have not been eyeballed on a small
   screen yet.
+
+## Phase 8 — Playlist folders, pins, playlist import (2026-12-06)
+
+Spotless reference: `crates/core/src/library.rs` (folders `lib_folders` /
+`lib_folder_items` with `parent_id` nesting, pins `lib_pins` with
+`MAX_PINS = 4`, kinds liked/playlist/album/artist/folder/podcast),
+`crates/core/src/spotify.rs` (embed-page `__NEXT_DATA__` parse, first 100
+tracks) and `crates/core/src/import.rs` (Spotify export JSON shapes,
+`YourLibrary.json`, local-track URIs). Ported as new code, not copied —
+and deliberately narrower than Spotless where Carmen's model is flatter
+(see "Scope decisions" below). GPL-3.0 already flagged to Rayyan.
+
+### What landed
+
+**Folders — one level, web + iOS.**
+- Web: `library_folders` + `playlist_folder_items` tables (migration v3,
+  SQLite + KV fallback, same pattern as `playlists.ts`); repo
+  `db/repos/libraryFolders.ts` (create/rename/delete, move in/out;
+  delete moves playlists back to the root — nothing is lost).
+  `PlaylistsSection` renders folder sections (collapsible, count,
+  rename/delete in the header menu) above the unfiled grid; the card
+  menu gains "Move to folder…" (folders + "Remove from folder").
+- iOS: `LibraryFolder` (`id/name/createdAt/position`) in `Library.swift`,
+  persisted in UserDefaults (`library.folders`); `LocalPlaylist.folderId`
+  (defaulted `nil` — old saves decode cleanly). `LibraryView` shows
+  folder `DisclosureGroup`s with rename/delete context menus and a
+  "New Folder" button; delete-folder alert states plainly that
+  playlists stay in the library.
+
+**Pins — playlists only, cap 4, web + iOS.**
+- `MAX_PLAYLIST_PINS = 4` (`types/models.ts`, matching Spotless's
+  `MAX_PINS`). Pinned band renders first, in pin order, with a pin badge
+  on the card/row; a pinned playlist never shows twice. Pin is
+  idempotent; unpin renumbers; pinning a 5th is refused with a plain
+  message ("Unpin one first — the limit is 4 playlists."). Web pins in
+  `library_pins` (SQL + KV fallback); iOS pins in UserDefaults
+  (`library.pins`); `deletePlaylist` prunes stale pins on both.
+
+**Playlist import from a link — web + iOS.**
+- Web link import already existed (`SpotifyImportDialog` + server
+  `/convert/spotify/*`, embed-page scrape, no credentials needed) and was
+  verified wired into `PlaylistsSection` — not rebuilt. YTM links import
+  direct via the existing playlist endpoint.
+- iOS link import is new (`State/SpotifyImport.swift`,
+  `Views/SpotifyImportView.swift`): `parseSpotifyLink` (Spotless port:
+  `spotify:` URIs, open/play.spotify.com, `/intl-xx/`, `/embed/`,
+  `/user/<name>/playlist/<id>`) fetches the public embed page with an
+  iPhone Safari UA and parses `__NEXT_DATA__`
+  (`props.pageProps.state.data.entity`, `trackList`); HTTP 404 or a 404
+  in the JSON means a private playlist and is reported as such. YTM
+  links (`list=` param or bare `PL|OLAK|RD|VL` id) import direct via
+  `api.playlist`. Each track resolves through the existing `/search`
+  with a title-or-artist word-overlap gate (`resultMatchesSource`);
+  a track that does not resolve is listed by name, never invented.
+
+**Import from a Spotify data export — web + iOS.**
+- File picker (web) / document picker (iOS, `.fileImporter`,
+  security-scoped access). `parseSpotifyExport` detects the file by its
+  keys, not its name: `playlists` → playlist files; `tracks`/`artists`
+  → `YourLibrary.json` ("Liked Songs" first, saved-album / followed-
+  artist counts shown, not imported — Carmen has no saved-album
+  library). Handles `localTrack` URIs
+  (`spotify:local:artist:album:title:seconds`, titles may contain
+  colons); non-song rows counted as skipped. Streaming-history files
+  (bare arrays) and non-export files are rejected with a plain error.
+- Resolve is best-effort, 3-at-a-time, in order, with live progress:
+  per-playlist report shows matched X/Y, search errors, skipped rows,
+  and the unresolved names in a disclosure. A playlist is created only
+  if at least one track matched; "Open playlist" jumps to it. The
+  Spotify-link path truncates at the embed page's first 100 tracks and
+  the report says so.
+
+### Scope decisions (deliberate, not gaps)
+- One-level folders, not Spotless's nested `parent_id` tree — the flat
+  list stays simple on a phone and nothing in the Library UI needs a
+  tree.
+- Playlist-only pins, cap 4 — Carmen has no pinnable albums/artists in
+  its library model, so Spotless's wider pin kinds are not ported.
+- Library backup/restore (`utils/libraryBackup`) does not carry
+  folders/pins: a restore recreates playlists with new ids, so folder
+  membership would break anyway. Worth a follow-up, not a silent lie.
+
+### Files
+- Web (new): `frontend/src/db/repos/libraryFolders.ts`,
+  `frontend/src/db/repos/libraryFolders.fallback.test.ts`,
+  `frontend/src/services/spotifyExport.ts`,
+  `frontend/src/services/spotifyExport.test.ts`,
+  `frontend/src/pages/library/SpotifyExportDialog.tsx`
+- Web (edited): `frontend/src/types/models.ts` (folder/pin types —
+  already on remote master via the Phase 7 push, which carried this
+  file's whole-disk content; byte-identical, not re-pushed here),
+  `frontend/src/db/migrations.ts` (v3), `frontend/src/components/icons.tsx`
+  (Folder/PushPin), `frontend/src/pages/library/glyphs.tsx`,
+  `frontend/src/pages/library/PlaylistsSection.tsx`
+- iOS (new): `ios/Carmen/State/SpotifyImport.swift`,
+  `ios/Carmen/Views/SpotifyImportView.swift`
+- iOS (edited): `ios/Carmen/State/Library.swift`,
+  `ios/Carmen/Views/LibraryView.swift`
+- No server changes: the existing `/search`, `/playlists/{id}` and
+  `/convert/*` endpoints sufficed.
+
+### Verification (2026-12-06, this build)
+- Web: typecheck pass; vitest **515/515 passed (36 files)** — baseline
+  500 (with 1 pre-existing failure in `playbackErrors.test.ts`, the
+  bug-fix agent's file, fixed by them meanwhile — not claimed here) +
+  15 new (7 folder/pin fallback + 8 export parse/resolve); production
+  build pass (PWA precache 57 entries).
+- iOS: `swift-format lint` exit 0 on all four touched Swift files; zero
+  non-`[Indentation]` warnings on lines written here (remaining flags
+  are pre-existing lines, verified against the diff). No Xcode on this
+  VM — compile proof is the CI `ios-check` job.
+- Push verified against real remote master: the connector's
+  `get_file_contents` reads the local worktree, not GitHub (proven: it
+  returned the local blob hash for a file at a remote SHA), so the
+  remote diff was done with `git fetch origin` + `git diff
+  origin/master` instead. Diff vs remote master (88bcdcf9) is only this
+  phase's work; `models.ts` was already identical on remote.
+
+### Honest remainders (need Rayyan's phone / a real browser)
+- Live playback proof on Rayyan's phone is not claimed here.
+- iOS compile proof is the CI `ios-check` job (no Xcode on this VM).
+- iOS Spotify-link import truncates at the embed page's first 100
+  tracks (noted in the UI report); full-list fetch needs the Pathfinder
+  GraphQL token Spotless uses — not built.
+- Export import resolves by title+artist search; a track with a
+  different title on YouTube Music (remix, live version, Arabic
+  transliteration) may not match and is reported, not forced.

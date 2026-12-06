@@ -11,11 +11,32 @@
 import Foundation
 import Observation
 
+/// A playlist folder — Phase 8. One level only (no parent): folders sit at
+/// the Library root and hold playlists. Port of Spotless's `lib_folders`,
+/// trimmed the same way as the web client's migration v3 (one level, no
+/// nesting — Spotless nests via `parent_id`, Carmen does not).
+struct LibraryFolder: Codable, Hashable, Identifiable, Sendable {
+    var id: UUID
+    var name: String
+    var createdAt: Date
+    var position: Int
+
+    init(name: String, position: Int) {
+        self.id = UUID()
+        self.name = name
+        self.createdAt = Date()
+        self.position = position
+    }
+}
+
 struct LocalPlaylist: Codable, Hashable, Identifiable, Sendable {
     var id: UUID
     var name: String
     var createdAt: Date
     var tracks: [Track]
+    /// Phase 8 — the folder this playlist sits in (`nil` = Library root).
+    /// Defaults to `nil` so playlists saved before folders decode cleanly.
+    var folderId: UUID? = nil
 
     init(name: String, tracks: [Track] = []) {
         self.id = UUID()
@@ -37,11 +58,15 @@ final class LibraryStore {
         static let playlists = "library.playlists"
         static let searchHistory = "library.searchHistory"
         static let suggestions = "library.suggestions"
+        static let folders = "library.folders"
+        static let pins = "library.pins"
     }
 
     private static let maxRecents = 10
     private static let maxSuggestions = 100
     private static let maxSearchHistory = 10
+    /// Pin cap — Phase 8, matching Spotless's `MAX_PINS` and the web client.
+    static let maxPins = 4
 
     @ObservationIgnored private let defaults: UserDefaults = .standard
 
@@ -50,6 +75,8 @@ final class LibraryStore {
     private var _playlists: [LocalPlaylist]
     private var _searchHistory: [String]
     private var _suggestions: [Track]
+    private var _folders: [LibraryFolder]
+    private var _pinnedPlaylistIds: [UUID]
 
     // MARK: Observable API (each mutation persists)
 
@@ -97,12 +124,33 @@ final class LibraryStore {
         }
     }
 
+    /// Playlist folders, in creation order. Phase 8.
+    var folders: [LibraryFolder] {
+        get { _folders }
+        set {
+            _folders = newValue
+            save(Key.folders, newValue)
+        }
+    }
+
+    /// Pinned playlist ids, in pin order — the Library renders them first.
+    /// Phase 8; capped at `maxPins`.
+    var pinnedPlaylistIds: [UUID] {
+        get { _pinnedPlaylistIds }
+        set {
+            _pinnedPlaylistIds = newValue
+            save(Key.pins, newValue)
+        }
+    }
+
     init() {
         _favorites = Self.load([Track].self, forKey: Key.favorites) ?? []
         _recents = Self.load([Track].self, forKey: Key.recents) ?? []
         _playlists = Self.load([LocalPlaylist].self, forKey: Key.playlists) ?? []
         _searchHistory = Self.load([String].self, forKey: Key.searchHistory) ?? []
         _suggestions = Self.load([Track].self, forKey: Key.suggestions) ?? []
+        _folders = Self.load([LibraryFolder].self, forKey: Key.folders) ?? []
+        _pinnedPlaylistIds = Self.load([UUID].self, forKey: Key.pins) ?? []
     }
 
     // MARK: Favorites
@@ -162,8 +210,19 @@ final class LibraryStore {
         return playlist
     }
 
+    /// Create a playlist already filled (playlist / export imports).
+    func createPlaylist(named name: String, tracks: [Track]) -> LocalPlaylist {
+        let playlist = LocalPlaylist(name: name, tracks: tracks)
+        playlists = _playlists + [playlist]
+        return playlist
+    }
+
     func deletePlaylist(id: UUID) {
         playlists = _playlists.filter { $0.id != id }
+        // A pin or a folder slot pointing at a deleted playlist must not linger.
+        if _pinnedPlaylistIds.contains(id) {
+            pinnedPlaylistIds = _pinnedPlaylistIds.filter { $0 != id }
+        }
     }
 
     func renamePlaylist(id: UUID, to name: String) {
@@ -204,6 +263,83 @@ final class LibraryStore {
 
     func playlist(id: UUID) -> LocalPlaylist? {
         _playlists.first { $0.id == id }
+    }
+
+    // MARK: Folders + pins (Phase 8)
+
+    func createFolder(named name: String) -> LibraryFolder {
+        let folder = LibraryFolder(name: name, position: _folders.count)
+        folders = _folders + [folder]
+        return folder
+    }
+
+    func renameFolder(id: UUID, to name: String) {
+        folders = _folders.map { folder in
+            guard folder.id == id else { return folder }
+            var copy = folder
+            copy.name = name
+            return copy
+        }
+    }
+
+    /// Delete a folder. Its playlists move back to the root — nothing the
+    /// user made is lost with it (same rule as Spotless's `delete_folder`
+    /// and the web client's migration v3).
+    func deleteFolder(id: UUID) {
+        folders = _folders.filter { $0.id != id }
+        playlists = _playlists.map { playlist in
+            guard playlist.folderId == id else { return playlist }
+            var copy = playlist
+            copy.folderId = nil
+            return copy
+        }
+    }
+
+    /// Move a playlist into a folder, or `nil` to move it back to the root.
+    func movePlaylist(id: UUID, toFolder folderId: UUID?) {
+        playlists = _playlists.map { playlist in
+            guard playlist.id == id else { return playlist }
+            var copy = playlist
+            copy.folderId = folderId
+            return copy
+        }
+    }
+
+    func isPinned(_ id: UUID) -> Bool {
+        _pinnedPlaylistIds.contains(id)
+    }
+
+    /// Pin a playlist at the end of the pinned list. Idempotent. Returns
+    /// `false` when the pin cap (`maxPins`) is hit, so the UI can say so
+    /// instead of silently dropping the pin.
+    @discardableResult
+    func pinPlaylist(id: UUID) -> Bool {
+        if _pinnedPlaylistIds.contains(id) { return true }
+        guard _pinnedPlaylistIds.count < Self.maxPins else { return false }
+        pinnedPlaylistIds = _pinnedPlaylistIds + [id]
+        return true
+    }
+
+    func unpinPlaylist(id: UUID) {
+        pinnedPlaylistIds = _pinnedPlaylistIds.filter { $0 != id }
+    }
+
+    /// Pinned playlists, in pin order. A pin pointing at a deleted playlist
+    /// is dropped on read, so a stale pin never shows an empty row (pins are
+    /// pruned for real in `deletePlaylist`).
+    var pinnedPlaylists: [LocalPlaylist] {
+        _pinnedPlaylistIds.compactMap { id in _playlists.first { $0.id == id } }
+    }
+
+    /// Playlists in a folder, in library order.
+    func playlistsInFolder(_ folderId: UUID) -> [LocalPlaylist] {
+        _playlists.filter { $0.folderId == folderId }
+    }
+
+    /// Playlists at the root that are not pinned (pinned ones render in
+    /// their own section, never twice).
+    var unfiledPlaylists: [LocalPlaylist] {
+        _playlists.filter { $0.folderId == nil && !_pinnedPlaylistIds.contains($0.id) }
     }
 
     // MARK: Search history
