@@ -72,6 +72,12 @@ import {
 import { audiobookSourceFor } from '../services/audiobooks';
 import { playbackSourceForAudioSource, type PlaybackSourceId } from './sourceLabel';
 import {
+  labelForAudioSource,
+  labelForStreamUrl,
+  loadFailureMessage,
+  playRejectionMessage,
+} from './playbackErrors';
+import {
   pickSyncRemoteSource,
   shouldAttemptDirectResolve,
 } from './playbackSource';
@@ -842,11 +848,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       audioEngineRef.current?.resume();
       const attempt = audio.play();
       if (attempt)
-        attempt.catch((playError: DOMException) =>
-          setError(
-            `Playback was blocked by the system (${playError?.name ?? 'unknown'})`,
-          ),
-        );
+        attempt.catch((playError: DOMException) => {
+          // An AbortError here is the player's own reload interrupting
+          // the play (retry / fallback after a failed resolve) — not a
+          // system block, so it shows no banner at all (see
+          // playRejectionMessage). Only a genuine NotAllowedError keeps
+          // the "blocked by the system" text.
+          const message = playRejectionMessage(
+            playError,
+            labelForAudioSource(sourceRef.current),
+          );
+          if (message) setError(message);
+        });
     } else {
       audio.pause();
     }
@@ -1335,11 +1348,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const attempt = audio.play();
         if (attempt) {
           attempt.catch((playError: DOMException) => {
-            if (playError?.name !== 'AbortError') {
+            const message = playRejectionMessage(playError, labelForAudioSource(primed));
+            if (message) {
               setBuffering(false);
-              setError(
-                `Playback was blocked by the system (${playError?.name ?? 'unknown'})`,
-              );
+              setError(message);
             }
           });
         }
@@ -1941,15 +1953,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const attempt = audio.play();
         if (attempt) {
           attempt.catch((playError: DOMException) => {
-            if (playError?.name !== 'AbortError') {
+            const message = playRejectionMessage(playError, labelForAudioSource(source));
+            if (message) {
               setBuffering(false);
               // Surface the rejection reason (NotAllowedError = autoplay /
-              // gesture gate, NotSupportedError = format, AbortError = a new
-              // load interrupted it) instead of swallowing it — the banner
-              // is the only place the cause becomes visible.
-              setError(
-                `Playback was blocked by the system (${playError?.name ?? 'unknown'})`,
-              );
+              // gesture gate, anything else = the source failed to load)
+              // instead of swallowing it — the banner is the only place
+              // the cause becomes visible. An AbortError means a new load
+              // interrupted this play, so it shows nothing: the load that
+              // interrupted it owns the error now.
+              setError(message);
             }
           });
         }
@@ -2397,39 +2410,42 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setBuffering(false);
     setIsPlaying(false);
 
-    let message = 'This track could not be played';
+    // The chain gave up: say plainly that the song could not be loaded
+    // and name the source that failed (see playbackErrors) — never "the
+    // system blocked it": a resolve failure is a load failure. The probe
+    // tests the primary stream server, so when IT answers 502 the
+    // failure belongs to it and it is named with its status; when it
+    // answers fine the element itself failed on the source it was on.
+    const probeUrl = streamUrl(videoId);
+    let probe: { ok: boolean; status: number } | null = null;
     try {
       // The probe must never pull the audio itself: a one-byte range keeps
       // the body tiny, and the stream is cancelled outright when the server
       // answers with the whole file anyway (a plain GET here used to buffer
       // entire songs during error storms — several MB each, one per failed
       // track switch, which is what an iOS Safari tab dies of).
-      const response = await fetch(streamUrl(videoId), {
+      const response = await fetch(probeUrl, {
         method: 'GET',
         cache: 'no-store',
         headers: { Range: 'bytes=0-1' },
       });
-      if (!response.ok) {
-        const payload = await response.json().catch(() => null);
-        message = payload?.detail || message;
-      } else {
-        void response.body?.cancel().catch(() => {});
-        // The server answers fine, so the failure is in the <audio> element
-        // itself. Surface the error code captured synchronously at the top
-        // of this handler (1=aborted, 2=network, 3=decode, 4=src-not-
-        // supported; networkState 0=empty, 1=idle, 2=loading, 3=no-source)
-        // instead of re-reading audio.error, which the retries above
-        // already cleared.
-        if (errorCode !== null) {
-          message = `${message} (audio error ${errorCode}, net ${errorNet}, ready ${errorReady})`;
-        } else if (errorSrc) {
-          message = `${message} (no media error, net ${errorNet}, ready ${errorReady})`;
-        }
-      }
+      probe = { ok: response.ok, status: response.status };
+      if (response.ok) void response.body?.cancel().catch(() => {});
     } catch {
-      /* keep the generic message */
+      /* probe never answered — the message names the primary server */
     }
-    setError(message);
+    setError(
+      loadFailureMessage({
+        sourceLabel: labelForAudioSource(source),
+        primaryLabel: labelForStreamUrl(probeUrl),
+        probeApplies: source.kind === 'stream' || source.kind === 'innertube',
+        probe,
+        errorCode,
+        networkState: errorNet,
+        readyState: errorReady,
+        hadSource: !!errorSrc,
+      }),
+    );
   }, [current?.videoId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The stall watchdog fires long after render, so it calls the latest
