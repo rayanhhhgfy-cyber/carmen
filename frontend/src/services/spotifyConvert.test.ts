@@ -73,7 +73,7 @@ describe('friendlyConvertError', () => {
 
   it('maps a bare FastAPI "Not Found" 404 (missing /convert route) to the outdated message', () => {
     expect(friendlyConvertError(404, 'Not Found')).toMatch(
-      /Playlist import isn't available on this Carmen server yet — api-carmen-v1\.syr\.qzz\.io is running an older Carmen build/,
+      /Playlist import isn't available on this Carmen server yet — carmen-api\.onrender\.com is running an older Carmen build/,
     );
   });
 
@@ -306,7 +306,7 @@ describe('resolveImportSource', () => {
     await expect(
       resolveImportSource(`https://open.spotify.com/playlist/${ID}`),
     ).rejects.toThrow(
-      /Playlist import isn't available on this Carmen server yet — api-carmen-v1\.syr\.qzz\.io is running an older Carmen build without the import & sharing endpoints/,
+      /Playlist import isn't available on this Carmen server yet — carmen-api\.onrender\.com is running an older Carmen build without the import & sharing endpoints/,
     );
   });
 
@@ -567,7 +567,7 @@ function routeFetch(routes: { probe?: 'json' | 'html' | 'down'; helper?: RouteHa
     if (url.hostname === 'itunes.apple.com') {
       return routes.api ? routes.api(url) : clientJson({ results: [] });
     }
-    if (url.hostname === 'api-carmen-v1.syr.qzz.io' && routes.api) {
+    if (url.hostname === 'carmen-api.onrender.com' && routes.api) {
       return routes.api(url);
     }
     throw new Error(`unexpected fetch: ${url.href}`);

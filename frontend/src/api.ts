@@ -4,7 +4,7 @@
 import { getSettingsSnapshot } from './settings/store';
 import type { LyricsProvider } from './types/models';
 
-const ENV_BASE = import.meta.env.VITE_API_BASE || 'https://api-carmen-v1.syr.qzz.io';
+const ENV_BASE = import.meta.env.VITE_API_BASE || 'https://carmen-api.onrender.com';
 
 function trimBase(value: unknown): string {
   return String(value || '').replace(/\/+$/, '');
@@ -14,7 +14,7 @@ function trimBase(value: unknown): string {
  * Base URL of the backend, without a trailing slash.
  *
  * Resolved per request so the "Server URL" override in Settings applies
- * without a restart (falls back to `VITE_API_BASE`, then the demo server).
+ * without a restart (falls back to `VITE_API_BASE`, then Rayyan's Render server).
  */
 export function apiBase(): string {
   const override = getSettingsSnapshot().apiBase;
@@ -137,14 +137,14 @@ export async function apiPostJson(path: string, body: unknown, signal?: AbortSig
 
 /** Absolute URL of the proxied audio stream for a video. */
 export function streamUrl(videoId: string): string {
-  // Streams deliberately do NOT follow apiBase() by default: our own Render
-  // server's IP is bot-checked by YouTube, so its /stream fails for every
-  // player client, while the demo server's streams still work (verified
-  // 2026-11-20). Search/browse keep using apiBase(). Set VITE_STREAM_BASE
-  // to your own server once it has YouTube cookies, and the Settings
-  // "Server URL" override still wins over both when it is set.
+  // Streams default to our own Render server (Rayyan's choice, 2026-12-06):
+  // it has the latest fixes (InnerTube tier, authenticated retry, warning
+  // logs) and its own YouTube cookies. The demo server stays the automatic
+  // fallback via streamFallbackUrl() when the primary fails. Set
+  // VITE_STREAM_BASE to override, and the Settings "Server URL" override
+  // still wins over both when it is set.
   const streamBase =
-    import.meta.env.VITE_STREAM_BASE || 'https://api-carmen-v1.syr.qzz.io';
+    import.meta.env.VITE_STREAM_BASE || 'https://carmen-api.onrender.com';
   const override = getSettingsSnapshot().apiBase;
   const base = trimBase(override) || trimBase(streamBase);
   return `${base}/stream?vidId=${encodeURIComponent(videoId)}`;

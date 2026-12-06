@@ -77,7 +77,7 @@ enum AccentOption: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 @Observable
 final class SettingsStore {
-    static let defaultBaseURL = "https://api-carmen-v1.syr.qzz.io"
+    static let defaultBaseURL = "https://carmen-api.onrender.com"
 
     /// Shared instance (Player reads the base URL and lyrics provider from it).
     /// Views should use this same instance via `@Environment`.
