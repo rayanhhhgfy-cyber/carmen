@@ -76,11 +76,20 @@ actor InnerTubeClient {
 
     private static let baseURL = URL(string: "https://music.youtube.com/youtubei/v1/")!
     private static let homepageURL = URL(string: "https://music.youtube.com/")!
+    /// Spotless's `SW_JS_DATA_URL` (`transport.rs`): the small config file
+    /// the web app's service worker reads — the visitorData source, not
+    /// the homepage (the homepage scrape below is only the fallback).
+    private static let swJSDataURL = URL(string: "https://music.youtube.com/sw.js_data")!
     private static let origin = "https://music.youtube.com"
 
-    /// visitorData is what separates a real session from a bot probe: it is
-    /// fetched once and reused until it goes stale (same 30-minute cache as
-    /// the server tier). Kept in memory only, never on disk.
+    /// The ANONYMOUS visitorData (Spotless's `anon_visitor` /
+    /// `set_anon_visitor_data`): this client is VISIONOS-only — a client
+    /// that never carries the account — so its visitorData must be a
+    /// fresh anonymous one, never a signed-in account's. VISIONOS
+    /// bot-checks "Topic" tracks on a missing or account-bound token
+    /// and plays with a fresh anonymous one (measured 2026-11-17).
+    /// Fetched once and reused until it goes stale (same 30-minute cache
+    /// as the server tier). Kept in memory only, never on disk.
     private static let visitorDataTTL: TimeInterval = 30 * 60
     /// `"visitorData"\s*:\s*"([^"]+)"` — the same pattern as the server tier
     /// (`server/core.py _VISITOR_DATA_RE`). Written as NSRegularExpression
@@ -98,8 +107,8 @@ actor InnerTubeClient {
         return URLSession(configuration: configuration)
     }()
 
-    private var visitorData: String?
-    private var visitorDataFetchedAt: Date?
+    private var anonVisitorData: String?
+    private var anonVisitorDataFetchedAt: Date?
 
     private init() {}
 
@@ -134,15 +143,15 @@ actor InnerTubeClient {
     // MARK: - visitorData
 
     private func visitorData(forceRefresh: Bool) async -> String? {
-        if !forceRefresh, let cached = visitorData, let fetchedAt = visitorDataFetchedAt,
+        if !forceRefresh, let cached = anonVisitorData, let fetchedAt = anonVisitorDataFetchedAt,
             Date().timeIntervalSince(fetchedAt) < Self.visitorDataTTL
         {
             return cached
         }
         do {
             let fresh = try await fetchVisitorData()
-            visitorData = fresh
-            visitorDataFetchedAt = Date()
+            anonVisitorData = fresh
+            anonVisitorDataFetchedAt = Date()
             return fresh
         } catch {
             DebugLog.log("innertube", "visitorData fetch failed: \(error.localizedDescription)")
@@ -150,12 +159,58 @@ actor InnerTubeClient {
         }
     }
 
+    /// Fetch a fresh ANONYMOUS visitorData from `sw.js_data` (Spotless
+    /// `fetch_web_config`): strip the `)]}'` guard, parse JSON, take the
+    /// `[0][2]` string starting Cgt/Cgs. Sent with `SOCS=CAI` (the EU
+    /// consent choice, as yt-dlp sends it) — without one an EU IP can be
+    /// answered with the consent interstitial instead of the config.
+    /// Falls back to the homepage scrape when sw.js_data yields nothing.
+    private func fetchVisitorData() async throws -> String {
+        do {
+            var request = URLRequest(url: Self.swJSDataURL)
+            request.setValue(InnerTubeClients.webRemix.userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("text/html,application/json", forHTTPHeaderField: "Accept")
+            request.setValue("SOCS=CAI", forHTTPHeaderField: "Cookie")
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode)
+            else {
+                throw InnerTubeError.homepage(status: (response as? HTTPURLResponse)?.statusCode ?? -1)
+            }
+            let body = String(decoding: data, as: UTF8.self)
+            if let token = Self.parseVisitorData(fromSwJSData: body) {
+                return token
+            }
+            DebugLog.log("innertube", "no visitorData in sw.js_data, falling back to homepage")
+        } catch {
+            DebugLog.log(
+                "innertube", "sw.js_data fetch failed (\(error.localizedDescription)), falling back to homepage"
+            )
+        }
+        return try await fetchVisitorDataFromHomepage()
+    }
+
+    /// The `[0][2]` Cgt/Cgs string in a sw.js_data body, or nil.
+    private static func parseVisitorData(fromSwJSData body: String) -> String? {
+        guard let jsonStart = body.firstIndex(of: "[") else { return nil }
+        let jsonText = String(body[jsonStart...])
+        guard let data = jsonText.data(using: .utf8),
+            let json = try? JSONSerialization.jsonObject(with: data),
+            let outer = json as? [Any],
+            let first = outer.first as? [Any],
+            first.count > 2,
+            let strings = first[2] as? [String]
+        else {
+            return nil
+        }
+        return strings.first { $0.hasPrefix("Cgt") || $0.hasPrefix("Cgs") }
+    }
+
     /// GET the YouTube Music homepage and pull `"visitorData"` out of the
     /// page, mirroring server/core.py `_fetch_visitor_data` (same regex).
     /// The server falls back to a WEB_REMIX search call when the page
     /// carries no token; this client does not — the server stream path is
     /// the fallback here.
-    private func fetchVisitorData() async throws -> String {
+    private func fetchVisitorDataFromHomepage() async throws -> String {
         var request = URLRequest(url: Self.homepageURL)
         request.setValue(InnerTubeClients.webRemix.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/json", forHTTPHeaderField: "Accept")

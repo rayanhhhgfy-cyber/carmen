@@ -1637,10 +1637,14 @@ class StreamTarget(NamedTuple):
 _INNERTUBE_BASE = "https://music.youtube.com/youtubei/v1/"
 _INNERTUBE_ORIGIN = "https://music.youtube.com"
 
-# (name, version, numeric client id, user agent, extra client fields).
-# Order matters: VISIONOS is tried first — it is the client that verified
-# working with direct URLs. WEB_REMIX is last: web clients need PO tokens
-# plus a signature timestamp, which this resolver does not generate.
+# (name, version, numeric client id, user agent, extra client fields,
+#  login_supported). Order matters: VISIONOS is tried first — it is the
+# client that verified working with direct URLs. WEB_REMIX is last: web
+# clients need PO tokens plus a signature timestamp, which this resolver
+# does not generate. `login_supported` mirrors Spotless's clients.json
+# (absent there means false): only WEB_REMIX ever carries the account —
+# VISIONOS and TVHTML5_SIMPLY always resolve anonymously, with their own
+# visitorData (see `_visitor_data`).
 _INNERTUBE_CLIENTS: tuple[dict, ...] = (
     {
         "name": "VISIONOS",
@@ -1657,6 +1661,7 @@ _INNERTUBE_CLIENTS: tuple[dict, ...] = (
             "deviceMake": "Apple",
             "deviceModel": "RealityDevice14,1",
         },
+        "login_supported": False,
     },
     {
         "name": "TVHTML5_SIMPLY",
@@ -1667,6 +1672,7 @@ _INNERTUBE_CLIENTS: tuple[dict, ...] = (
             "(unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"
         ),
         "extra": {},
+        "login_supported": False,
     },
     {
         "name": "WEB_REMIX",
@@ -1677,14 +1683,27 @@ _INNERTUBE_CLIENTS: tuple[dict, ...] = (
             "Gecko/20100101 Firefox/140.0"
         ),
         "extra": {},
+        "login_supported": True,
     },
 )
 
 # visitorData is what separates a real session from a bot probe: it is
 # fetched once and reused until it goes stale (or a player call fails,
 # which refreshes it). Kept in memory only, never on disk.
+#
+# TWO caches (Spotless's `set_anon_visitor_data` / `visitor_for`):
+# the session token for loginSupported clients (WEB_REMIX) and a SEPARATE
+# anonymous token for the clients that never carry the account (VISIONOS,
+# TVHTML5_SIMPLY). VISIONOS bot-checks "Topic" tracks when its
+# visitorData is missing or the signed-in account's, and plays with a
+# fresh anonymous one (Spotless, measured 2026-11-17) — so the anon
+# clients must never be handed the session token, and a refresh of one
+# cache never disturbs the other. Each cache is fetched independently
+# (its own homepage + search round), so the two tokens can diverge.
 _cached_visitor_data: str | None = None
 _cached_visitor_data_at: float = 0.0
+_cached_anon_visitor_data: str | None = None
+_cached_anon_visitor_data_at: float = 0.0
 _visitor_data_ttl = 30 * 60  # 30 minutes
 _VISITOR_DATA_RE = re.compile(r'"visitorData"\s*:\s*"([^"]+)"')
 
@@ -1744,16 +1763,30 @@ def _fetch_visitor_data() -> str:
     return match.group(1)
 
 
-def _visitor_data(force_refresh: bool = False) -> str:
-    """Cached visitorData, refreshed when stale or on demand."""
+def _visitor_data(force_refresh: bool = False, anon: bool = False) -> str:
+    """
+    Cached visitorData, refreshed when stale or on demand.
+
+    :param anon: the SEPARATE anonymous token for loginSupported:false
+        clients (VISIONOS, TVHTML5_SIMPLY) — never the session token
+        (Spotless's ``visitor_for``). ``False`` is the session token for
+        WEB_REMIX.
+    """
     global _cached_visitor_data, _cached_visitor_data_at
+    global _cached_anon_visitor_data, _cached_anon_visitor_data_at
     with _download_guard:
-        cached, at = _cached_visitor_data, _cached_visitor_data_at
+        if anon:
+            cached, at = _cached_anon_visitor_data, _cached_anon_visitor_data_at
+        else:
+            cached, at = _cached_visitor_data, _cached_visitor_data_at
     if not force_refresh and cached and time.time() - at < _visitor_data_ttl:
         return cached
     fresh = _fetch_visitor_data()
     with _download_guard:
-        _cached_visitor_data, _cached_visitor_data_at = fresh, time.time()
+        if anon:
+            _cached_anon_visitor_data, _cached_anon_visitor_data_at = fresh, time.time()
+        else:
+            _cached_visitor_data, _cached_visitor_data_at = fresh, time.time()
     return fresh
 
 
@@ -1848,11 +1881,14 @@ def resolve_stream_url_innertube(video_id: str, skip: set | None = None) -> Stre
     Resolve a direct CDN URL for *video_id* via InnerTube — the main
     stream tier (see the section header above).
 
-    Walks :data:`_INNERTUBE_CLIENTS` in order with the cached visitorData
-    and returns the first playable response with a direct audio URL. A
-    bot-checked answer (UNPLAYABLE / no audio) moves to the next client;
-    when every client fails, the visitorData is refreshed once and the
-    first client is retried, because a stale token is the common cause.
+    Walks :data:`_INNERTUBE_CLIENTS` in order and returns the first
+    playable response with a direct audio URL. Each client sends its own
+    visitorData — the anonymous token for loginSupported:false clients
+    (VISIONOS, TVHTML5_SIMPLY), the session token for WEB_REMIX
+    (Spotless's ``visitor_for``). A bot-checked answer (UNPLAYABLE / no
+    audio) moves to the next client; when every client fails, the
+    visitorData is refreshed once and the first client is retried,
+    because a stale token is the common cause.
 
     :param skip: InnerTube client labels (``innertube:<NAME>``) whose URL
                  the CDN already rejected for this request
@@ -1936,8 +1972,12 @@ def resolve_stream_url_innertube(video_id: str, skip: set | None = None) -> Stre
         )
 
     for attempt_no in (False, True):  # second pass = after a visitorData refresh
-        visitor_data = _visitor_data(force_refresh=attempt_no)
         for client in _INNERTUBE_CLIENTS:
+            # The anon token for clients that never log in, the session
+            # token for WEB_REMIX (Spotless `visitor_for`).
+            visitor_data = _visitor_data(
+                force_refresh=attempt_no, anon=not client["login_supported"]
+            )
             target = attempt(client, visitor_data)
             if target is not None:
                 return target
@@ -1956,9 +1996,16 @@ def resolve_stream_url_innertube(video_id: str, skip: set | None = None) -> Stre
             "InnerTube: anonymous clients bot-checked for %s, retrying authenticated",
             video_id,
         )
-        visitor_data = _visitor_data()
         for client in _INNERTUBE_CLIENTS:
-            target = attempt(client, visitor_data, auth_headers)
+            # The cookie only ever rides with a client that supports login
+            # (Spotless `headers`: `set_login && login_supported`); the
+            # anon clients retry with their own token, unauthenticated.
+            visitor_data = _visitor_data(anon=not client["login_supported"])
+            target = attempt(
+                client,
+                visitor_data,
+                auth_headers if client["login_supported"] else None,
+            )
             if target is not None:
                 return target
     raise last_error or ValueError(

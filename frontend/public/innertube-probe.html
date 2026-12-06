@@ -1,25 +1,26 @@
 <!doctype html>
 <!--
-  Carmen × Spotless — InnerTube CORS probe (Phase 1, 2026-12-06).
+  Carmen × Spotless — InnerTube probe (Phase 1 proxy leg, 2026-12-06).
 
-  Purpose: answer ONE question from a REAL browser origin — can this web
-  app call music.youtube.com directly (the serverless path), or does the
-  browser's CORS policy block it? The VM's Chromium cannot answer this
+  Purpose: answer ONE question from a REAL browser origin — does Kifak
+  Inta resolve through the app's own same-origin proxy
+  (`/api/innertube/player`)? The VM's Chromium cannot answer this
   (proxy-blocked), so this page is run from the deployed site on a real
   browser / Rayyan's phone.
 
   Standalone by design: no app code, no dependencies, no build step. It
-  duplicates the three calls the web client (`src/services/innertube.ts`)
-  makes, so it stays valid even if the app bundle changes. It never plays
-  audio — it only resolves, and it prints every outcome to the page AND
-  to the console, so a tester can read it without devtools.
+  never plays audio — it only resolves, and it prints every outcome to
+  the page AND to the console, so a tester can read it without devtools.
 
   Steps, in order:
-    (a) GET https://music.youtube.com/ — scrape visitorData from the page.
-    (b) POST .../youtubei/v1/player with Content-Type: application/json
-        (+ X-YouTube-Client-Name/Version headers) — the preflighted shape.
-    (c) The same POST with Content-Type: text/plain and no custom
-        headers — the simple-request shape, which needs no preflight.
+    (a)–(c) The OLD direct calls to music.youtube.com, kept only as
+        documentation of why they fail: the CORS verdict (2026-12-06)
+        is RED on all three — the browser blocks them. The web app no
+        longer makes these calls at all.
+    (d) POST /api/innertube/player { videoId } — the same-origin proxy.
+        THIS is the verdict now: if it resolves a direct audio URL, the
+        proxy leg works; if it 502s, YouTube is bot-checking Vercel's
+        IPs too and /stream stays the fallback.
 
   How to run: open https://carmen-cyan.vercel.app/innertube-probe.html
   (or the same path on any deployment of this site) in a real browser,
@@ -49,9 +50,12 @@
 <body>
 <h1>Carmen — InnerTube CORS probe</h1>
 <p>
-  Tests whether this browser (from this site's origin) can call
-  <code>music.youtube.com</code> directly. Results print below and to the
-  console. Nothing is played and nothing is uploaded.
+  Tests whether Kifak Inta resolves through the app's own same-origin
+  proxy (<code>/api/innertube/player</code>). The old direct calls to
+  <code>music.youtube.com</code> are kept below only as documentation of
+  why they fail (CORS RED, 2026-12-06) — the web app no longer makes
+  them. Results print below and to the console. Nothing is played and
+  nothing is uploaded.
 </p>
 <label>
   Video id:
@@ -184,6 +188,46 @@
     }
   }
 
+  async function stepProxy(videoId) {
+    log('(d) POST /api/innertube/player { videoId: ' + videoId + ' } — the same-origin proxy…');
+    var startedAt = Date.now();
+    try {
+      var res = await fetch('/api/innertube/player', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoId: videoId }),
+        signal: AbortSignal.timeout(20000)
+      });
+      var ms = Date.now() - startedAt;
+      log('    HTTP ' + res.status + ' in ' + ms + ' ms.');
+      var json = await res.json().catch(function () { return null; });
+      if (!json) {
+        log('    Body readable: NO — the response was not JSON.');
+        return { ok: false };
+      }
+      if (json.url) {
+        log('    Resolved via ' + json.client + ' (itag ' + json.itag + '): ' + String(json.url).slice(0, 60) + '….');
+        if (json.attempts) {
+          json.attempts.forEach(function (a) {
+            log('      attempt ' + a.client + ': HTTP ' + a.httpStatus + ' status=' + a.status + ' — ' + a.reason + ' (' + a.ms + ' ms)');
+          });
+        }
+        if (json.visitorDataRefreshed) log('    (visitorData was refreshed once mid-resolve.)');
+        return { ok: true, url: json.url };
+      }
+      log('    No URL — proxy error: ' + (json.error || 'unknown'));
+      if (json.attempts) {
+        json.attempts.forEach(function (a) {
+          log('      attempt ' + a.client + ': HTTP ' + a.httpStatus + ' status=' + a.status + ' — ' + a.reason + ' (' + a.ms + ' ms)');
+        });
+      }
+      return { ok: false, error: json.error || 'unknown' };
+    } catch (err) {
+      log('    FAILED: ' + err.name + ' — ' + err.message);
+      return { ok: false, error: err.message };
+    }
+  }
+
   async function run() {
     logEl.textContent = '';
     verdictEl.className = '';
@@ -192,18 +236,22 @@
     log('Origin: ' + location.origin);
     log('Video: ' + videoId);
     log('');
+    log('— Direct calls (documentation only — expected to fail, CORS RED) —');
     var visitorData = await stepVisitorData();
     log('');
     var b = await stepPlayer(videoId, visitorData, 'application/json');
     log('');
     var c = await stepPlayer(videoId, visitorData, 'text/plain');
     log('');
-    if ((b.ok && b.direct) || (c.ok && c.direct)) {
-      setVerdict('ok', 'CORS ALLOWS direct InnerTube — the web app can go serverless (direct URL resolved).');
+    log('— Same-origin proxy (the verdict) —');
+    var d = await stepProxy(videoId);
+    log('');
+    if (d.ok) {
+      setVerdict('ok', 'PROXY OK — Kifak Inta resolves through /api/innertube/player (direct URL received).');
     } else if (b.transportFailed && c.transportFailed) {
-      setVerdict('blocked', 'CORS BLOCKS direct InnerTube from this origin — the web app must keep using /stream (or a same-origin proxy).');
+      setVerdict('blocked', 'PROXY FAILED (' + (d.error || 'no URL') + ') — direct is CORS-blocked too, so the song must come from /stream.');
     } else {
-      setVerdict('inconclusive', 'INCONCLUSIVE — the calls answered but no direct URL came back. See the steps above (bot-check? ciphered-only formats?).');
+      setVerdict('inconclusive', 'PROXY FAILED (' + (d.error || 'no URL') + ') — the proxy could not resolve it. See the attempts above (bot-check on Vercel IPs?).');
     }
     log('Done. Copy this log (or a screenshot) back to the coordinator.');
   }

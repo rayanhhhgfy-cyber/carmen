@@ -1,18 +1,18 @@
 /**
- * Tests for the direct InnerTube client (`innertube.ts`): format picking,
- * client rotation, visitorData caching, the JSON → text/plain fallback,
- * and the session latch. Every fetch is mocked — the live network is
- * never touched here; the real-browser check is `public/innertube-probe.html`.
+ * Tests for the same-origin InnerTube proxy client (`innertube.ts`):
+ * format picking, the client registry, the player-body shape, and the
+ * proxy resolve (one POST to the app's own origin — the browser never
+ * touches music.youtube.com). Every fetch is mocked — the live network
+ * is never touched here; the real-browser check is
+ * `public/innertube-probe.html`.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   buildPlayerBody,
-  createMemoryStorage,
-  fetchVisitorData,
   getCachedDirectUrl,
   getLastInnertubeAttempts,
-  getVisitorData,
+  INNERTUBE_PROXY_URL,
   INNERTUBE_STREAM_CLIENTS,
   isDirectUnavailable,
   pickDirectAudioFormat,
@@ -58,11 +58,72 @@ function createMockFetch(
   return { fetchMock, calls };
 }
 
-function playerResponse(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+/** A proxy 200 body for a VISIONOS resolve (itag 140). */
+function proxySuccess(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    playabilityStatus: { status: 'OK' },
-    streamingData: {
-      expiresInSeconds: '21540',
+    url: 'https://googlevideo.example/m4a140',
+    itag: 140,
+    client: 'VISIONOS',
+    expiresInSeconds: '21540',
+    attempts: [
+      {
+        client: 'VISIONOS',
+        contentType: 'application/json',
+        httpStatus: 200,
+        status: 'OK',
+        reason: 'OK',
+        ms: 420,
+      },
+    ],
+    visitorDataRefreshed: false,
+    ...overrides,
+  };
+}
+
+/** A proxy 502 body: every client bot-checked. */
+function proxyFailure(): Record<string, unknown> {
+  return {
+    error: "InnerTube could not resolve a stream URL: Sign in to confirm you're not a bot",
+    attempts: [
+      {
+        client: 'VISIONOS',
+        contentType: 'application/json',
+        httpStatus: 200,
+        status: 'UNPLAYABLE',
+        reason: "Sign in to confirm you're not a bot",
+        ms: 380,
+      },
+      {
+        client: 'TVHTML5_SIMPLY',
+        contentType: 'application/json',
+        httpStatus: 200,
+        status: 'UNPLAYABLE',
+        reason: "Sign in to confirm you're not a bot",
+        ms: 410,
+      },
+      {
+        client: 'WEB_REMIX',
+        contentType: 'application/json',
+        httpStatus: 200,
+        status: 'UNPLAYABLE',
+        reason: "Sign in to confirm you're not a bot",
+        ms: 390,
+      },
+    ],
+  };
+}
+
+function depsFor(fetchMock: unknown): InnertubeDeps {
+  return { fetchImpl: fetchMock as typeof fetch };
+}
+
+beforeEach(() => {
+  resetInnertubeState();
+});
+
+describe('pickDirectAudioFormat', () => {
+  it('prefers itag 140 over a higher-bitrate opus format', () => {
+    const data = {
       adaptiveFormats: [
         {
           itag: 251,
@@ -77,22 +138,8 @@ function playerResponse(overrides: Record<string, unknown> = {}): Record<string,
           bitrate: 128000,
         },
       ],
-    },
-    ...overrides,
-  };
-}
-
-function depsFor(fetchMock: unknown): InnertubeDeps {
-  return { fetchImpl: fetchMock as typeof fetch, storage: createMemoryStorage() };
-}
-
-beforeEach(() => {
-  resetInnertubeState();
-});
-
-describe('pickDirectAudioFormat', () => {
-  it('prefers itag 140 over a higher-bitrate opus format', () => {
-    expect(pickDirectAudioFormat(playerResponse().streamingData)).toEqual({
+    };
+    expect(pickDirectAudioFormat(data)).toEqual({
       url: 'https://googlevideo.example/m4a140',
       itag: 140,
     });
@@ -188,57 +235,16 @@ describe('client registry', () => {
     expect(INNERTUBE_STREAM_CLIENTS[2]!.clientId).toBe('67');
     expect(INNERTUBE_STREAM_CLIENTS[2]!.clientVersion).toBe('1.20260213.01.00');
   });
-});
 
-describe('visitorData', () => {
-  it('scrapes visitorData from the homepage and caches it for 30 minutes', async () => {
-    const { fetchMock, calls } = createMockFetch(() =>
-      mockResponse('<html>"visitorData":"CgtVISITOR123"</html>'),
-    );
-    const deps = depsFor(fetchMock);
-    expect(await getVisitorData(false, deps)).toBe('CgtVISITOR123');
-    expect(await getVisitorData(false, deps)).toBe('CgtVISITOR123');
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe('https://music.youtube.com/');
-  });
-
-  it('falls back to a WEB_REMIX search when the homepage carries no token', async () => {
-    const { fetchMock, calls } = createMockFetch((url) => {
-      if (url === 'https://music.youtube.com/') return mockResponse('<html>no token</html>');
-      return mockResponse('{"responseContext":{"visitorData":"CgtSEARCH456"}}');
-    });
-    const deps = depsFor(fetchMock);
-    expect(await fetchVisitorData(deps)).toBe('CgtSEARCH456');
-    expect(calls).toHaveLength(2);
-    expect(calls[1]!.url).toContain('/youtubei/v1/search');
-  });
-
-  it('returns null when neither the homepage nor the search answers', async () => {
-    const { fetchMock } = createMockFetch(() => new TypeError('Failed to fetch'));
-    expect(await fetchVisitorData(depsFor(fetchMock))).toBeNull();
-  });
-
-  it('force-refresh bypasses the cache', async () => {
-    let n = 0;
-    const { fetchMock, calls } = createMockFetch(() => {
-      n += 1;
-      return mockResponse(`<html>"visitorData":"CgtV${n}"</html>`);
-    });
-    const deps = depsFor(fetchMock);
-    expect(await getVisitorData(false, deps)).toBe('CgtV1');
-    expect(await getVisitorData(true, deps)).toBe('CgtV2');
-    expect(calls).toHaveLength(2);
+  it('points at the same-origin proxy, never at music.youtube.com', () => {
+    expect(INNERTUBE_PROXY_URL).toBe('/api/innertube/player');
+    expect(INNERTUBE_PROXY_URL).not.toContain('youtube.com');
   });
 });
 
-describe('resolveDirectStreamUrl', () => {
-  it('resolves via VISIONOS on the first client, preferring itag 140', async () => {
-    const { fetchMock, calls } = createMockFetch((url) => {
-      if (url === 'https://music.youtube.com/') {
-        return mockResponse('<html>"visitorData":"CgtVD"</html>');
-      }
-      return mockResponse(playerResponse());
-    });
+describe('resolveDirectStreamUrl (proxy)', () => {
+  it('resolves with one POST to the same-origin proxy', async () => {
+    const { fetchMock, calls } = createMockFetch(() => mockResponse(proxySuccess()));
     const result = await resolveDirectStreamUrl('RYUsdVmMxxc', depsFor(fetchMock));
     expect(result).not.toBeNull();
     expect(result!.url).toBe('https://googlevideo.example/m4a140');
@@ -246,104 +252,47 @@ describe('resolveDirectStreamUrl', () => {
     expect(result!.client).toBe('VISIONOS');
     expect(result!.attempts).toHaveLength(1);
     expect(result!.attempts[0]!.status).toBe('OK');
+    // Exactly one call, to the proxy — no direct YouTube call anywhere.
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe('/api/innertube/player');
+    expect(calls[0]!.init?.method).toBe('POST');
+    expect(JSON.parse(String(calls[0]!.init?.body ?? '{}'))).toEqual({
+      videoId: 'RYUsdVmMxxc',
+    });
+    expect(calls.every((c) => !c.url.includes('youtube.com'))).toBe(true);
     // The URL is cached for the player's synchronous prime.
     expect(getCachedDirectUrl('RYUsdVmMxxc')?.url).toBe('https://googlevideo.example/m4a140');
-    // The JSON attempt carried the client headers (preflighted shape).
-    const playerCall = calls.find((c) => c.url.includes('/player'));
-    expect(playerCall!.init?.headers).toMatchObject({
-      'Content-Type': 'application/json',
-      'X-YouTube-Client-Name': '101',
-    });
+    // The proxy's per-client attempts surface in the diagnostics.
+    expect(getLastInnertubeAttempts()).toHaveLength(1);
+    expect(getLastInnertubeAttempts()[0]!.client).toBe('VISIONOS');
   });
 
-  it('moves to the next client when one answers UNPLAYABLE (bot-check)', async () => {
-    const { fetchMock } = createMockFetch((url, init) => {
-      if (url === 'https://music.youtube.com/') {
-        return mockResponse('<html>"visitorData":"CgtVD"</html>');
-      }
-      const body = JSON.parse(String(init?.body ?? '{}')) as { context: { client: { clientName: string } } };
-      if (body.context.client.clientName === 'VISIONOS') {
-        return mockResponse(
-          playerResponse({
-            playabilityStatus: {
-              status: 'UNPLAYABLE',
-              reason: "Sign in to confirm you're not a bot",
-            },
-            streamingData: undefined,
-          }),
-        );
-      }
-      return mockResponse(playerResponse());
-    });
-    const result = await resolveDirectStreamUrl('abc123', depsFor(fetchMock));
-    expect(result?.client).toBe('TVHTML5_SIMPLY');
-    expect(result?.url).toBe('https://googlevideo.example/m4a140');
-    const attempts = getLastInnertubeAttempts();
-    expect(attempts).toHaveLength(2);
-    expect(attempts[0]!.client).toBe('VISIONOS');
-    expect(attempts[0]!.status).toBe('UNPLAYABLE');
-    expect(attempts[0]!.reason).toContain("Sign in to confirm");
-    expect(attempts[1]!.client).toBe('TVHTML5_SIMPLY');
-  });
-
-  it('moves on when a client answers OK but has no direct audio format', async () => {
-    const { fetchMock } = createMockFetch((url, init) => {
-      if (url === 'https://music.youtube.com/') {
-        return mockResponse('<html>"visitorData":"CgtVD"</html>');
-      }
-      const body = JSON.parse(String(init?.body ?? '{}')) as { context: { client: { clientName: string } } };
-      if (body.context.client.clientName === 'VISIONOS') {
-        return mockResponse(playerResponse({ streamingData: { adaptiveFormats: [] } }));
-      }
-      return mockResponse(playerResponse());
-    });
-    const result = await resolveDirectStreamUrl('abc123', depsFor(fetchMock));
-    expect(result?.client).toBe('TVHTML5_SIMPLY');
-  });
-
-  it('refreshes visitorData once when every client fails, then gives up', async () => {
-    let homepageGets = 0;
-    const { fetchMock } = createMockFetch((url) => {
-      if (url === 'https://music.youtube.com/') {
-        homepageGets += 1;
-        return mockResponse(`<html>"visitorData":"CgtVD${homepageGets}"</html>`);
-      }
-      return mockResponse(
-        playerResponse({
-          playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'Sign in' },
-          streamingData: undefined,
-        }),
-      );
-    });
+  it('returns null on a proxy 502 and surfaces the proxy attempts — without latching', async () => {
+    const { fetchMock } = createMockFetch(() =>
+      mockResponse(proxyFailure(), { ok: false, status: 502 }),
+    );
     const result = await resolveDirectStreamUrl('abc123', depsFor(fetchMock));
     expect(result).toBeNull();
-    expect(homepageGets).toBe(2);
-    expect(getLastInnertubeAttempts()).toHaveLength(6);
+    expect(isDirectUnavailable()).toBe(false);
+    const attempts = getLastInnertubeAttempts();
+    expect(attempts).toHaveLength(3);
+    expect(attempts.map((a) => a.client)).toEqual([
+      'VISIONOS',
+      'TVHTML5_SIMPLY',
+      'WEB_REMIX',
+    ]);
+    expect(attempts[0]!.reason).toContain("Sign in to confirm");
   });
 
-  it('retries a client as text/plain when the JSON attempt dies at the network layer', async () => {
-    const { fetchMock, calls } = createMockFetch((url, init) => {
-      if (url === 'https://music.youtube.com/') {
-        return mockResponse('<html>"visitorData":"CgtVD"</html>');
-      }
-      const headers = (init?.headers ?? {}) as Record<string, string>;
-      if (headers['Content-Type'] === 'application/json') {
-        throw new TypeError('Failed to fetch');
-      }
-      return mockResponse(playerResponse());
-    });
-    const result = await resolveDirectStreamUrl('abc123', depsFor(fetchMock));
-    expect(result?.client).toBe('VISIONOS');
-    expect(result?.attempts[0]!.contentType).toBe('text/plain');
-    const playerCalls = calls.filter((c) => c.url.includes('/player'));
-    expect(playerCalls).toHaveLength(2);
-    expect((playerCalls[1]!.init?.headers as Record<string, string>)['Content-Type']).toBe(
-      'text/plain',
+  it('returns null on a proxy 400 (bad videoId) without latching', async () => {
+    const { fetchMock } = createMockFetch(() =>
+      mockResponse({ error: 'missing or invalid videoId' }, { ok: false, status: 400 }),
     );
-    expect(playerCalls[1]!.init?.headers).not.toHaveProperty('X-YouTube-Client-Name');
+    expect(await resolveDirectStreamUrl('abc123', depsFor(fetchMock))).toBeNull();
+    expect(isDirectUnavailable()).toBe(false);
   });
 
-  it('latches "direct unavailable" when every attempt dies with a transport error', async () => {
+  it('latches "direct unavailable" when the proxy itself is unreachable (transport error)', async () => {
     const { fetchMock, calls } = createMockFetch(() => new TypeError('Failed to fetch'));
     const deps = depsFor(fetchMock);
     expect(await resolveDirectStreamUrl('abc123', deps)).toBeNull();
@@ -354,29 +303,18 @@ describe('resolveDirectStreamUrl', () => {
     expect(calls).toHaveLength(callsAfterFirst);
   });
 
-  it('does NOT latch on per-video refusals (UNPLAYABLE is about the video)', async () => {
-    const { fetchMock } = createMockFetch((url) => {
-      if (url === 'https://music.youtube.com/') {
-        return mockResponse('<html>"visitorData":"CgtVD"</html>');
-      }
-      return mockResponse(
-        playerResponse({
-          playabilityStatus: { status: 'UNPLAYABLE', reason: 'Video unavailable' },
-          streamingData: undefined,
-        }),
-      );
+  it('does NOT latch on a proxy timeout (AbortError) — the proxy may just be slow once', async () => {
+    const { fetchMock } = createMockFetch(() => {
+      const error = new Error('The operation timed out.');
+      error.name = 'AbortError';
+      return error;
     });
     expect(await resolveDirectStreamUrl('abc123', depsFor(fetchMock))).toBeNull();
     expect(isDirectUnavailable()).toBe(false);
   });
 
   it('returns the cached URL without any network on a repeat resolve', async () => {
-    const { fetchMock, calls } = createMockFetch((url) => {
-      if (url === 'https://music.youtube.com/') {
-        return mockResponse('<html>"visitorData":"CgtVD"</html>');
-      }
-      return mockResponse(playerResponse());
-    });
+    const { fetchMock, calls } = createMockFetch(() => mockResponse(proxySuccess()));
     const deps = depsFor(fetchMock);
     const first = await resolveDirectStreamUrl('abc123', deps);
     expect(first).not.toBeNull();
