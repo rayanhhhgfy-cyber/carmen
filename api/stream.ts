@@ -48,7 +48,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         headers: { 'User-Agent': UA },
       });
       if (!meta.ok) {
-        lastStatus = meta.status;
+        lastStatus = `meta ${meta.status}` as any;
         continue;
       }
       const payload: any = await meta.json().catch(() => null);
@@ -71,7 +71,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       });
       const type = (upstream.headers.get('content-type') || '').toLowerCase();
       if (!upstream.ok || !type.startsWith('audio/') || !upstream.body) {
-        lastStatus = upstream.status || 502;
+        lastStatus = `cdn ${upstream.status} ${type}` as any;
         await upstream.body?.cancel().catch(() => undefined);
         continue;
       }
