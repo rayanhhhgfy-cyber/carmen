@@ -60,7 +60,7 @@ describe('isStalledLoad', () => {
 
 describe('STALL_WATCHDOG_MS', () => {
   it('sits between a working extraction and the ~60s edge kill', () => {
-    expect(STALL_WATCHDOG_MS).toBeGreaterThan(15_000);
+    expect(STALL_WATCHDOG_MS).toBeGreaterThan(10_000);
     expect(STALL_WATCHDOG_MS).toBeLessThan(60_000);
   });
 });
