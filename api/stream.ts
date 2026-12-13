@@ -40,17 +40,35 @@ export default async function handler(req: any, res: any): Promise<void> {
   let lastStatus = 502;
   for (const host of instances()) {
     try {
-      const upstream = await fetch(
-        `https://${host}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`,
-        {
-          headers: {
-            'User-Agent': UA,
-            Referer: `https://${host}/watch?v=${videoId}`,
-            ...(range ? { Range: range } : {}),
-          },
-          redirect: 'follow',
+      // Resolve the direct itag-140 URL from the instance API, then relay
+      // the CDN bytes: the companion proxy itself 403s datacenter IPs
+      // (Vercel included, proven live 2026-12-13), while the signed CDN
+      // URL it hands out plays from here.
+      const meta = await fetch(`https://${host}/api/v1/videos/${encodeURIComponent(videoId)}`, {
+        headers: { 'User-Agent': UA },
+      });
+      if (!meta.ok) {
+        lastStatus = meta.status;
+        continue;
+      }
+      const payload: any = await meta.json().catch(() => null);
+      const formats: any[] = Array.isArray(payload?.adaptiveFormats) ? payload.adaptiveFormats : [];
+      const picked =
+        formats.find((f) => String(f?.itag) === '140' && typeof f?.url === 'string') ||
+        formats.find(
+          (f) => typeof f?.type === 'string' && f.type.startsWith('audio/mp4') && typeof f?.url === 'string',
+        );
+      if (!picked) {
+        lastStatus = 502;
+        continue;
+      }
+      const upstream = await fetch(picked.url, {
+        headers: {
+          'User-Agent': UA,
+          ...(range ? { Range: range } : {}),
         },
-      );
+        redirect: 'follow',
+      });
       const type = (upstream.headers.get('content-type') || '').toLowerCase();
       if (!upstream.ok || !type.startsWith('audio/') || !upstream.body) {
         lastStatus = upstream.status || 502;
