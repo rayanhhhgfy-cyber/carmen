@@ -73,7 +73,7 @@ export function playbackSourceForStreamUrl(url: string): PlaybackSourceId {
     return 'carmen';
   }
   if (host === DEMO_RELAY_HOST) return 'relay';
-  if (host.endsWith('chocolatemoo53.com')) return 'invidious';
+  if (url.startsWith('/api/stream') || host.endsWith('chocolatemoo53.com')) return 'invidious';
   if (host === RENDER_HOST) return 'carmen';
   return 'custom';
 }

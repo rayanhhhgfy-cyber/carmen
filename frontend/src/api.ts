@@ -216,5 +216,5 @@ export async function fetchTrackMeta(
  * directly — no Carmen server in the path at all.
  */
 export function invidiousStreamUrl(videoId: string): string {
-  return `https://yt.chocolatemoo53.com/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
+  return `/api/stream?vidId=${encodeURIComponent(videoId)}`;
 }

@@ -17,7 +17,7 @@
  *
  * ffmpeg / MP3 / ID3 are deliberately gone — see DEVELOPMENT.md.
  */
-import { apiGet, streamUrl } from '../api';
+import { apiGet, invidiousStreamUrl, streamFallbackUrl, streamUrl } from '../api';
 import { fetchMotionArtwork, saveMotionArtwork } from '../artwork/motion';
 import {
   deleteDownloadRow,
@@ -71,7 +71,29 @@ async function fetchAudioOnce(
   try {
     // `no-store`: never reuse a response the player's <audio> element left in
     // the HTTP cache — those are fetched without an Origin header.
-    response = await fetch(streamUrl(videoId), { cache: 'no-store', signal });
+    // Primary server, then the other Carmen server, then the same-origin
+    // backup relay — a download must not die on one bot-checked server.
+    const candidates = [
+      streamUrl(videoId),
+      streamFallbackUrl(videoId),
+      invidiousStreamUrl(videoId),
+    ].filter((u): u is string => Boolean(u));
+    let lastResponse: Response | null = null;
+    for (const candidate of candidates) {
+      try {
+        const attempt = await fetch(candidate, { cache: 'no-store', signal });
+        if (attempt.ok) {
+          lastResponse = attempt;
+          break;
+        }
+        lastResponse = attempt;
+      } catch (cause) {
+        if ((cause as Error)?.name === 'AbortError') throw cause;
+        lastResponse = null;
+      }
+    }
+    if (!lastResponse) throw networkError(new Error('all stream servers unreachable'));
+    response = lastResponse;
   } catch (cause) {
     // An abort is a user cancel, not a network failure: re-throw it
     // unwrapped so the pipeline never retries it or holds the queue.
