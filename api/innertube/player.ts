@@ -400,7 +400,8 @@ function pickDirectAudioFormat(
   const audio = formats.filter(
     (format) =>
       typeof format.mimeType === 'string' &&
-      format.mimeType.startsWith('audio/') &&
+      // audio/mp4 (AAC) only: opus/webm is unplayable in iOS Safari.
+      format.mimeType.startsWith('audio/mp4') &&
       typeof format.url === 'string' &&
       format.url.length > 0,
   );

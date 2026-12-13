@@ -675,6 +675,16 @@ async def _proxy_audio(
         await client.aclose()
         raise _UpstreamRejected(f"upstream responded with {status}")
 
+    # A 200/206 that is not audio is a bot-wall / error page wearing a
+    # success status (proven live 2026-12-13: an Invidious instance
+    # answered 206 text/html). Serving it hands the player bytes it can
+    # only report as NotSupportedError — reject so the next tier runs.
+    upstream_type = (upstream.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if upstream_type and not upstream_type.startswith(("audio/", "video/mp4", "application/octet-stream")):
+        await upstream.aclose()
+        await client.aclose()
+        raise _UpstreamRejected(f"upstream content-type is {upstream_type}, not audio")
+
     if slice_start:
         # The rescue reopen succeeded or not — a now-rejected status is the
         # same "another player client may fix this" situation as before.
@@ -1051,7 +1061,7 @@ async def _stream_uncached(
         return relayed
 
     # 3) relay through the server
-    while len(skip) <= len(STREAM_CLIENTS):
+    while len(skip) <= len(STREAM_CLIENTS) + 8:  # + Invidious instances
         try:
             with debuglog.timed(f"resolve_stream_url {vid_id}", log):
                 target = await loop.run_in_executor(

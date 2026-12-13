@@ -1290,7 +1290,9 @@ streaming_options = {
     "cookiefile": "server/cookies.txt",
     "no_warnings": True,
     "js_runtimes": {"deno": {}},
-    "format": "bestaudio[ext=m4a]/bestaudio/best",
+    # m4a/AAC only: opus/webm (itag 251) is unplayable in iOS Safari
+    # (NotSupportedError) and poisons offline downloads the same way.
+    "format": "bestaudio[ext=m4a]",
 }
 
 _download_locks: dict[str, threading.Lock] = {}
@@ -1447,6 +1449,11 @@ def _watch_url(video_id: str) -> str:
 # yields a plain audio file.
 STREAM_CLIENTS: tuple[str | None, ...] = (
     None,  # yt-dlp's default selection
+    "android_vr",
+    "tv_downgraded",
+    "web_embedded",
+    "ios",
+    "android",
     "mweb",
     "web_safari",
     "tv_embedded",
@@ -1862,10 +1869,12 @@ def _pick_innertube_audio(streaming_data: dict) -> tuple[str, int] | None:
     formats = (streaming_data.get("adaptiveFormats") or []) + (
         streaming_data.get("formats") or []
     )
+    # audio/mp4 (AAC) only — opus/webm cannot play in iOS Safari
+    # (NotSupportedError) and must never be picked or downloaded.
     audio = [
         f
         for f in formats
-        if str(f.get("mimeType") or "").startswith("audio/") and f.get("url")
+        if str(f.get("mimeType") or "").startswith("audio/mp4") and f.get("url")
     ]
     if not audio:
         return None
@@ -2013,6 +2022,91 @@ def resolve_stream_url_innertube(video_id: str, skip: set | None = None) -> Stre
     )
 
 
+
+# ── Invidious fallback tier ───────────────────────────────────────────────
+# Every datacenter IP we own (Render, Vercel, the demo relay) is currently
+# bot-checked by YouTube for uncached tracks (proven live 2026-12-13:
+# Al-Mulk l5eim2qD2I8 and Kifak Inta RYUsdVmMxxc both 502 "Sign in to
+# confirm you're not a bot" on all three). Public Invidious instances run
+# their own companion extractors on IPs YouTube still answers, and their
+# `latest_version?itag=140&local=true` endpoint proxies the AAC/m4a audio
+# with range support — so this tier resolves to that URL and the normal
+# relay serves/caches it like any other tier. Instances come from
+# INVIDIOUS_INSTANCES (comma-separated hosts) plus the live
+# api.invidious.io list (api=true entries), refreshed hourly; the built-in
+# default is the instance proven live on 2026-12-13.
+_INVIDIOUS_DEFAULTS = ("yt.chocolatemoo53.com",)
+_INVIDIOUS_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+)
+_invidious_cache: tuple[float, list[str]] = (0.0, [])
+
+
+def _invidious_instances() -> list[str]:
+    """Instance hosts to try, env first, then the live public list."""
+    global _invidious_cache
+    env = [
+        h.strip().removeprefix("https://").removeprefix("http://").rstrip("/")
+        for h in os.environ.get("INVIDIOUS_INSTANCES", "").split(",")
+        if h.strip()
+    ]
+    now = time.time()
+    cached_at, cached = _invidious_cache
+    if now - cached_at > 3600:
+        found: list[str] = []
+        try:
+            req = Request(
+                "https://api.invidious.io/instances.json",
+                headers={"User-Agent": _INVIDIOUS_UA},
+            )
+            with urlopen(req, timeout=8) as resp:  # noqa: S310 - fixed https URL
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+            for _name, info in payload:
+                if info.get("api") and info.get("type") == "https" and info.get("uri"):
+                    host = urlparse(info["uri"]).hostname
+                    if host:
+                        found.append(host)
+        except Exception as exc:  # noqa: BLE001 - list is best-effort
+            log.debug("Invidious instance list fetch failed: %s", exc)
+        _invidious_cache = (now, found)
+        cached = found
+    ordered: list[str] = []
+    for host in [*env, *cached, *_INVIDIOUS_DEFAULTS]:
+        if host and host not in ordered:
+            ordered.append(host)
+    return ordered
+
+
+def resolve_stream_url_invidious(
+    video_id: str, skip: set | None = None
+) -> StreamTarget:
+    """
+    Resolve via a public Invidious instance's proxied itag-140 (AAC) audio.
+
+    The instance is only *named* here; bytes flow through the normal relay
+    (`_proxy_audio`), which validates the upstream content type, forwards
+    ranges, and tees complete bodies into the disk/Telegram cache — so a
+    song rescued by this tier is a normal cached song afterwards. The
+    browser UA + watch-page Referer are required: without them the
+    companion answers 403 (proven live 2026-12-13).
+    """
+    skip = skip or set()
+    for host in _invidious_instances():
+        client = f"invidious:{host}"
+        if client in skip:
+            continue
+        return StreamTarget(
+            f"https://{host}/latest_version?id={video_id}&itag=140&local=true",
+            {
+                "User-Agent": _INVIDIOUS_UA,
+                "Referer": f"https://{host}/watch?v={video_id}",
+            },
+            client,
+        )
+    raise ValueError("no Invidious instance available")
+
+
 def resolve_stream_url(
     video_id: str,
     skip: set | None = None,
@@ -2071,6 +2165,17 @@ def resolve_stream_url(
                 time.time() + get_stream_url_ttl(target.url),
                 target.client,
             )
+        return target
+
+    # Invidious tier: our own IPs are bot-checked, a public instance's
+    # companion usually is not. The relay validates what comes back, and
+    # a rejected instance lands in `skip`, so the next call names the
+    # next instance before the yt-dlp ladder grinds.
+    try:
+        target = resolve_stream_url_invidious(video_id, skip)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Invidious tier unavailable for %s: %s", video_id, exc)
+    else:
         return target
 
     last_error: Exception | None = None

@@ -107,6 +107,10 @@ const BLOB_LIMIT = 3;
 export async function localBlobSource(videoId: string): Promise<AudioSource | null> {
   const record = getLocalRecord(videoId);
   if (!record) return null;
+  // Downloads stored before the m4a-only fix may be opus/webm, which iOS
+  // Safari cannot play — treat them as not downloaded so playback falls
+  // through to the stream chain instead of dying on the local file.
+  if (/\.(webm|ogg|opus)$/i.test(record.audioPath)) return null;
 
   const cached = blobUrls.get(videoId);
   if (cached) return { url: cached, kind: 'blob' };

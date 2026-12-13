@@ -27,6 +27,7 @@ export type PlaybackSourceId =
   | 'relay'
   | 'direct'
   | 'custom'
+  | 'invidious'
   | 'podcast'
   | 'audiobook'
   | 'musicVideo'
@@ -39,6 +40,7 @@ export const PLAYBACK_SOURCE_LABELS: Record<PlaybackSourceId, string> = {
   relay: 'Relay Server',
   direct: 'YouTube Music',
   custom: 'Carmen Server',
+  invidious: 'Backup Server',
   podcast: 'Podcast',
   audiobook: 'Audiobook',
   /**
@@ -71,6 +73,7 @@ export function playbackSourceForStreamUrl(url: string): PlaybackSourceId {
     return 'carmen';
   }
   if (host === DEMO_RELAY_HOST) return 'relay';
+  if (host.endsWith('chocolatemoo53.com')) return 'invidious';
   if (host === RENDER_HOST) return 'carmen';
   return 'custom';
 }

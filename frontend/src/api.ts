@@ -206,3 +206,15 @@ export async function fetchTrackMeta(
   trackMetaCache.set(key, request);
   return request;
 }
+
+/**
+ * Last-resort direct stream via a public Invidious instance (itag 140,
+ * AAC/m4a, range-capable). Tried only after BOTH Carmen servers failed:
+ * every datacenter IP we own is bot-checked by YouTube for uncached
+ * tracks (proven live 2026-12-13), while the instance's companion
+ * extractor still answers. The <audio> element plays it cross-origin
+ * directly — no Carmen server in the path at all.
+ */
+export function invidiousStreamUrl(videoId: string): string {
+  return `https://yt.chocolatemoo53.com/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
+}

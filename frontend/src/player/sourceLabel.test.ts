@@ -132,6 +132,7 @@ describe('PLAYBACK_SOURCE_LABELS', () => {
       relay: 'Relay Server',
       direct: 'YouTube Music',
       custom: 'Carmen Server',
+      invidious: 'Backup Server',
       podcast: 'Podcast',
       audiobook: 'Audiobook',
       musicVideo: 'Music Video',

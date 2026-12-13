@@ -12,7 +12,7 @@ import {
   type SyntheticEvent,
 } from 'react';
 
-import { apiGet, fetchTrackMeta, streamFallbackUrl, streamUrl } from '../api';
+import { apiGet, fetchTrackMeta, invidiousStreamUrl, streamFallbackUrl, streamUrl } from '../api';
 import { getFlagsSnapshot } from '../db/flags';
 import { loadPlayback } from '../db/repos/playback';
 import {
@@ -2367,7 +2367,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // a cold disk), and by the retry the file is on disk and serves fast.
       // Only if the retry also fails do we fall back to the other server.
       const fallback = streamFallbackUrl(videoId);
-      const retried = sourceRef.current === source && (source as { retried?: boolean }).retried;
+      const retried =
+        source.url !== streamUrl(videoId) ||
+        (sourceRef.current === source && (source as { retried?: boolean }).retried);
       if (!retried) {
         try {
           if (audio) {
@@ -2387,7 +2389,28 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           /* fall through to the demo fallback below */
         }
       }
-      if (fallback && source.url !== fallback) {
+      // Both Carmen servers failed: last resort is the public Invidious
+      // backup (direct itag-140 AAC, no Carmen server in the path).
+      const backup = invidiousStreamUrl(videoId);
+      if ((source.url === fallback || !fallback) && source.url !== backup) {
+        try {
+          if (audio) {
+            const backupSource: AudioSource = { url: backup, kind: 'stream' };
+            sourceRef.current = backupSource;
+            setPlaybackSource(playbackSourceForAudioSource(backupSource));
+            setBuffering(true);
+            audio.src = backup;
+            audio.load();
+            const attempt = audio.play();
+            if (attempt) attempt.catch(() => setBuffering(false));
+            armWatchdog(backupSource);
+            return;
+          }
+        } catch {
+          /* fall through to the error below */
+        }
+      }
+      if (fallback && source.url === streamUrl(videoId)) {
         try {
           if (audio) {
             const fallbackSource: AudioSource = { url: fallback, kind: 'stream' };

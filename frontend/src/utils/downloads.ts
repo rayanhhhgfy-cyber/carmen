@@ -95,6 +95,14 @@ async function fetchAudioOnce(
   }
 
   const contentType = response.headers.get('content-type');
+  // Never store opus/webm: iOS Safari cannot play it, so the download
+  // would be a dead file that only fails offline (2026-12-13). Failing
+  // here keeps the retry/fallback honest instead.
+  if (/webm|ogg|opus/i.test(contentType || '')) {
+    const error = new Error('Server sent an audio format this device cannot play');
+    (error as Error & { retryable?: boolean }).retryable = true;
+    throw error;
+  }
   const total = Number(response.headers.get('content-length')) || 0;
 
   if (!response.body || !total) {
