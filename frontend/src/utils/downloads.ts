@@ -77,6 +77,7 @@ async function fetchAudioOnce(
       streamUrl(videoId),
       streamFallbackUrl(videoId),
       invidiousStreamUrl(videoId),
+      `/api/stream?vidId=${encodeURIComponent(videoId)}`,
     ].filter((u): u is string => Boolean(u));
     let lastResponse: Response | null = null;
     for (const candidate of candidates) {
