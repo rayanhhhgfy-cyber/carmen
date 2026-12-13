@@ -1,5 +1,9 @@
 import asyncio
 import functools
+import hashlib
+import hmac
+import secrets
+import struct
 import logging
 import os
 import re
@@ -100,6 +104,98 @@ _REJECTED_STATUS = {400, 401, 403, 404, 410, 429, 500, 502, 503, 504}
 _CHUNK = 64 * 1024
 
 _RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+|\*)/(\d+|\*)")
+
+# ── Client-side cache upload ────────────────────────────────────────────────
+# Every datacenter IP we own is bot-checked by YouTube and the Invidious
+# companion 403s datacenter IPs too (proven 2026-12-13), so the only path
+# that can fetch an uncached song is the listener's own phone (Backup leg).
+# When that leg plays, the client uploads the bytes it fetched here; the
+# file lands in the disk cache and is mirrored to Telegram, so the NEXT
+# play (anyone, any server with the mapping) is a cache hit. Playback is
+# never limited to cached songs — this only fills the cache behind it.
+#
+# Auth: a short-lived HMAC token bound to one video id, issued by
+# GET /stream/cache-token. The signing key is CARMEN_CACHE_UPLOAD_SECRET,
+# else the bot token (already a server-only secret), else an ephemeral
+# per-process key (tokens die on restart — the client just re-asks).
+# Issuance is open (the app has no accounts), so the real guards are the
+# token binding, the size cap, MP4/AAC validation, per-IP rate limits,
+# and never overwriting an existing cache entry.
+_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+_UPLOAD_MIN_BYTES = 50 * 1024
+_UPLOAD_TOKEN_TTL = 600
+_UPLOAD_RATE_LIMIT = 12  # uploads per IP per hour
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+_MP4_BRANDS = {b"M4A ", b"M4B ", b"mp42", b"mp41", b"isom", b"iso2", b"dash"}
+_upload_hits: dict[str, list[float]] = {}
+_ephemeral_secret = secrets.token_bytes(32)
+
+
+def _upload_secret() -> bytes:
+    configured = os.environ.get("CARMEN_CACHE_UPLOAD_SECRET") or os.environ.get(
+        "BOT_TOKEN"
+    )
+    return configured.encode() if configured else _ephemeral_secret
+
+
+def _issue_upload_token(vid_id: str) -> str:
+    expires = int(time.time()) + _UPLOAD_TOKEN_TTL
+    mac = hmac.new(
+        _upload_secret(), f"{vid_id}.{expires}".encode(), hashlib.sha256
+    ).hexdigest()
+    return f"{expires}.{mac}"
+
+
+def _valid_upload_token(vid_id: str, token: str | None) -> bool:
+    if not token or "." not in token:
+        return False
+    expires_raw, mac = token.split(".", 1)
+    try:
+        expires = int(expires_raw)
+    except ValueError:
+        return False
+    if expires < time.time():
+        return False
+    expected = hmac.new(
+        _upload_secret(), f"{vid_id}.{expires}".encode(), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(mac, expected)
+
+
+def _valid_mp4_audio(head: bytes, tail_boxes: set[bytes]) -> bool:
+    """ftyp with an audio brand up front; moov+mdat boxes present."""
+    if len(head) < 16 or head[4:8] != b"ftyp":
+        return False
+    if head[8:12] not in _MP4_BRANDS:
+        return False
+    return b"moov" in tail_boxes and b"mdat" in tail_boxes
+
+
+def _scan_mp4_boxes(path: Path) -> set[bytes]:
+    """Top-level box types of an MP4 file (headers only, no payload reads)."""
+    boxes: set[bytes] = set()
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            offset = 0
+            while offset + 8 <= size:
+                handle.seek(offset)
+                header = handle.read(16)
+                if len(header) < 8:
+                    break
+                box_size = struct.unpack(">I", header[:4])[0]
+                boxes.add(header[4:8])
+                if box_size == 1 and len(header) >= 16:
+                    box_size = struct.unpack(">Q", header[8:16])[0]
+                elif box_size == 0:
+                    break  # box runs to EOF
+                if box_size < 8:
+                    break
+                offset += box_size
+    except OSError:
+        return set()
+    return boxes
+
 
 
 class _UpstreamRejected(Exception):
@@ -905,6 +1001,102 @@ async def _demo_relay(
     except Exception as exc:  # noqa: BLE001
         log.warning("Demo relay failed for %s: %s", vid_id, exc)
         return None
+
+
+@router.get(
+    "/stream/cache-token",
+    summary="Client Cache Upload Token",
+    response_description="Short-lived token to upload fetched audio for caching",
+)
+@sanitized
+async def stream_cache_token(
+    vidId: str = Query(..., description="YouTube video ID the client fetched"),
+):
+    """Issue the upload token for one video, or say it is already cached."""
+    if not _VIDEO_ID_RE.match(vidId):
+        raise HTTPException(status_code=400, detail="Invalid video id")
+    if find_cached_audio(vidId):
+        return {"cached": True}
+    if state.tg_client and CHAT_ID and await _get_tg_file_id(vidId):
+        return {"cached": True}
+    return {"cached": False, "grant": _issue_upload_token(vidId)}
+
+
+@router.post(
+    "/stream/cache-upload",
+    summary="Client Cache Upload",
+    response_description="Store client-fetched AAC audio in the cache + Telegram",
+)
+async def stream_cache_upload(
+    request: Request,
+    vidId: str = Query(..., description="YouTube video ID the audio belongs to"),
+):
+    """
+    Accept the audio bytes the listener's phone fetched via the Backup leg.
+
+    Raw body (audio/mp4), header ``X-Carmen-Upload-Token`` from
+    /stream/cache-token. Validated (token, size, MP4 boxes), written
+    atomically into the disk cache, then mirrored to Telegram in the
+    background — the next play is a cache hit on this server and, via
+    the Telegram mapping, on every server sharing the index.
+    """
+    if not _VIDEO_ID_RE.match(vidId):
+        raise HTTPException(status_code=400, detail="Invalid video id")
+    if not _valid_upload_token(vidId, request.headers.get("x-carmen-upload-token")):
+        raise HTTPException(status_code=401, detail="Invalid or expired upload token")
+    content_type = (request.headers.get("content-type") or "").lower()
+    if not (
+        content_type.startswith("audio/mp4")
+        or content_type.startswith("audio/x-m4a")
+        or content_type.startswith("audio/m4a")
+    ):
+        raise HTTPException(status_code=415, detail="Only AAC/mp4 audio is cached")
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    hits = [t for t in _upload_hits.get(client_ip, []) if now - t < 3600]
+    if len(hits) >= _UPLOAD_RATE_LIMIT:
+        raise HTTPException(status_code=429, detail="Too many cache uploads")
+    hits.append(now)
+    _upload_hits[client_ip] = hits
+    if find_cached_audio(vidId):
+        return {"stored": False, "alreadyCached": True}
+
+    AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    part = AUDIO_CACHE_DIR / f"{vidId}.{uuid.uuid4().hex}.part"
+    total = 0
+    head = b""
+    try:
+        with part.open("wb") as handle:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > _UPLOAD_MAX_BYTES:
+                    raise HTTPException(status_code=413, detail="Audio file too large")
+                if len(head) < 16:
+                    head += chunk[: 16 - len(head)]
+                handle.write(chunk)
+        if total < _UPLOAD_MIN_BYTES:
+            raise HTTPException(status_code=422, detail="Audio file too small")
+        if not _valid_mp4_audio(head, _scan_mp4_boxes(part)):
+            raise HTTPException(status_code=422, detail="Not a valid AAC/mp4 file")
+        final = AUDIO_CACHE_DIR / f"{vidId}.m4a"
+        if find_cached_audio(vidId):
+            part.unlink(missing_ok=True)
+            return {"stored": False, "alreadyCached": True}
+        part.replace(final)
+    except HTTPException:
+        part.unlink(missing_ok=True)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        part.unlink(missing_ok=True)
+        log.warning("Client cache upload failed for %s: %s", vidId, exc)
+        raise HTTPException(status_code=500, detail="Cache upload failed") from exc
+
+    _prune_audio_cache()
+    telegram = "queued" if state.tg_client and CHAT_ID else "unconfigured"
+    if telegram == "queued":
+        asyncio.create_task(_ensure_tg_copy(vidId, final))
+    log.info("Client-uploaded cache copy of %s (%s)", vidId, debuglog.fmt_bytes(total))
+    return {"stored": True, "size": total, "telegram": telegram}
 
 
 @router.get(

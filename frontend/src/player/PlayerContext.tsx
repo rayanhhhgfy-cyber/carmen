@@ -81,7 +81,16 @@ import {
   pickSyncRemoteSource,
   shouldAttemptDirectResolve,
 } from './playbackSource';
-import { STALL_WATCHDOG_MS, isStalledLoad } from './stallWatchdog';
+import { isStalledLoad } from './stallWatchdog';
+import {
+  clearLegLatch,
+  isBackupStreamUrl,
+  isLegLatched,
+  isServerStreamUrl,
+  recordLegFailure,
+  uploadFetchedAudioToCache,
+  watchdogMsForSource,
+} from './clientCache';
 import {
   VIDEO_SYNC_INTERVAL_MS,
   isPictureInPictureAvailable,
@@ -128,9 +137,18 @@ import {
  * between the two network legs.
  */
 function remoteSourceFor(videoId: string): AudioSource {
+  // A Carmen server leg that just failed is latched for ten minutes:
+  // start on the next leg instead of paying its stall again per song.
+  // Both latched → straight to the Backup leg (the phone's own IP).
+  const primary = streamUrl(videoId);
+  const fallback = streamFallbackUrl(videoId);
+  if (isLegLatched(primary)) {
+    if (fallback && !isLegLatched(fallback)) return { url: fallback, kind: 'stream' };
+    return { url: invidiousStreamUrl(videoId), kind: 'stream' };
+  }
   const source = pickSyncRemoteSource(getSettingsSnapshot().playbackSourceMode, {
     cachedDirectUrl: getCachedDirectUrl(videoId)?.url ?? null,
-    renderUrl: streamUrl(videoId),
+    renderUrl: primary,
   });
   // Every web mode ends on the relay leg, so the pick is never null
   // here — the fallback only guards a future mode with no legs at all.
@@ -1214,9 +1232,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             error: !!audio.error,
           })
         ) {
+          (source as { stalled?: boolean }).stalled = true;
           void handleErrorRef.current();
         }
-      }, STALL_WATCHDOG_MS);
+      }, watchdogMsForSource(source.url));
     },
     [clearWatchdog],
   );
@@ -2357,6 +2376,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
 
     if (source.kind === 'stream') {
+      // Latch a failed Carmen server leg so the next songs skip it
+      // instead of paying its stall again (old-code regionals hang 51s).
+      if (isServerStreamUrl(source.url)) recordLegFailure(source.url);
       // The primary stream failed: try the other server before giving up.
       // A song plays when it is in EITHER server's cache (the demo's large
       // cache or our own Telegram cache). The guard keeps a failed fallback
@@ -2369,6 +2391,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const fallback = streamFallbackUrl(videoId);
       const retried =
         source.url !== streamUrl(videoId) ||
+        (source as { stalled?: boolean }).stalled === true ||
         (sourceRef.current === source && (source as { retried?: boolean }).retried);
       if (!retried) {
         try {
@@ -2392,7 +2415,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // Both Carmen servers failed: last resort is the public Invidious
       // backup (direct itag-140 AAC, no Carmen server in the path).
       const backup = invidiousStreamUrl(videoId);
-      if ((source.url === fallback || !fallback) && source.url !== backup) {
+      const fallbackLatched = !!fallback && isLegLatched(fallback);
+      if (
+        (source.url === fallback || !fallback || fallbackLatched) &&
+        source.url !== backup
+      ) {
         try {
           if (audio) {
             const backupSource: AudioSource = { url: backup, kind: 'stream' };
@@ -2710,6 +2737,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const onAudioPlaying = (event: SyntheticEvent<HTMLAudioElement>) => {
     if (!isActiveElement(event.currentTarget)) return;
     clearStall();
+    const source = sourceRef.current;
+    if (source) clearLegLatch(source.url);
+    // The Backup leg fetched this song from the phone's own IP — the
+    // one path datacenter bot-checks cannot block. Upload those bytes
+    // so the server caches them (disk + Telegram) for the next play.
+    if (source && current && isBackupStreamUrl(source.url)) {
+      void uploadFetchedAudioToCache(current.videoId, source.url);
+    }
   };
 
   const onAudioWaiting = (event: SyntheticEvent<HTMLAudioElement>) => {
