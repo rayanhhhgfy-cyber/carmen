@@ -21,7 +21,7 @@ const CARMEN_STREAM: AudioSource = {
   kind: 'stream',
 };
 const RELAY_STREAM: AudioSource = {
-  url: 'https://api-carmen-v1.syr.qzz.io/stream?vidId=abc',
+  url: 'https://carmen-api-eu.onrender.com/stream?vidId=abc',
   kind: 'stream',
 };
 
@@ -38,6 +38,15 @@ describe('playbackSourceForStreamUrl', () => {
     expect(
       playbackSourceForStreamUrl('https://my-server.example/stream?vidId=abc'),
     ).toBe('custom');
+  });
+
+  it('names the same-origin backup relay "invidious" (relative /api/stream)', () => {
+    expect(playbackSourceForStreamUrl('/api/stream?vidId=abc')).toBe('invidious');
+    expect(
+      playbackSourceForStreamUrl(
+        'https://yt.chocolatemoo53.com/latest_version?id=abc&itag=140&local=true',
+      ),
+    ).toBe('invidious');
   });
 
   it('treats an unparseable URL as the user\'s own server, never the relay', () => {

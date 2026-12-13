@@ -29,19 +29,42 @@
  * bundled one (Spotless's `set_client_version`).
  *
  * Retry: transient failures (network error, timeout, 5xx, 429, or the
- * HTML bot-wall 403) are retried per client (3 attempts, ~500ms
+ * HTML bot-wall 403) are retried per client (2 attempts, ~500ms
  * backoff, Spotless's `RetryPolicy` shape); a 200 with UNPLAYABLE moves
  * to the next client. When every client is bot-checked, both visitorData
- * tokens are refreshed once and the clients are retried. A soft 9s
- * deadline stops starting new attempts — Vercel Hobby functions cap at
- * 10s, and a half-finished resolve must still answer (502 + attempts)
- * instead of timing out silently.
+ * tokens are refreshed once and the clients are retried. A soft 3.5s
+ * deadline stops starting new attempts, so a bot-checked resolve
+ * answers (502 + attempts) fast enough for the client to fall through
+ * to the next server immediately instead of stalling the tap.
  *
  * HONEST RISK: this runs on Vercel's IPs. YouTube may bot-check them for
  * a video exactly like it bot-checks Render's (Fairuz "Kifak Inta",
  * RYUsdVmMxxc, is the proof case). The Render /stream path stays the
  * fallback after this proxy — do not remove it until Kifak Inta plays
  * through here live.
+ *
+ * RE-VERIFIED 2026-12-13 (live, both proof tracks): Vercel answers 502
+ * in 1.4–2.1s — every client UNPLAYABLE/LOGIN_REQUIRED "Sign in to
+ * confirm you're not a bot", twice (visitor refresh included). The same
+ * requests from a clean IP answer OK: VISIONOS itag 140 plain `url`
+ * (no signatureCipher, no PoToken) serving full ranges. So the block
+ * is the datacenter IP's reputation, not the client, version or
+ * visitorData — and a PoToken would not lift it (PoToken gates format
+ * access/SABR for web/TV clients, which answer "The page needs to be
+ * reloaded" without one; it does not clear an IP bot-check, and
+ * minting one needs BotGuard attestation, not feasible secret-free in
+ * a serverless function). Clients deliberately NOT added, measured
+ * 2026-12-13 from a clean IP: ANDROID_VR and IOS answer OK with itag
+ * 140 but their URLs serve only the first 1 MiB (plain GET, `bytes=0-`
+ * and any range starting ≥1 MiB all 403) — adding them would report a
+ * false success that dies ~1 minute in; TVHTML5_SIMPLY_EMBEDDED_PLAYER
+ * is dead ("no longer supported"), WEB_EMBEDDED_PLAYER/MWEB/TVHTML5
+ * need a PoToken, IOS_MUSIC/ANDROID_MUSIC demand sign-in. VISIONOS
+ * stays the only anonymous full-range client. What this proxy CAN do
+ * is degrade instantly: clients race in parallel, the whole resolve
+ * is capped at 3.5s, and an all-clients bot-check latches for 2 min
+ * (module scope) so repeat plays get an immediate, explicit 502
+ * `{ botChecked: true, retryAfterSeconds }` and fall through at once.
  *
  * Request:  POST { "videoId": "<11-char id>" }  (GET ?videoId=… also works,
  *           for the probe page and curl checks.)
@@ -122,15 +145,17 @@ const WEB_UA = CLIENTS[2]!.userAgent;
 /** visitorData lifetime, matching the server tier (30 minutes). */
 const VISITOR_DATA_TTL_MS = 30 * 60 * 1000;
 /** Per-request timeout for the sw.js_data fetch. */
-const WEB_CONFIG_TIMEOUT_MS = 8000;
+const WEB_CONFIG_TIMEOUT_MS = 2500;
 /** Per-attempt timeout for a /player POST. */
-const PLAYER_TIMEOUT_MS = 5000;
-/** Attempts per client on transient failures (Spotless retries 3×). */
-const MAX_ATTEMPTS_PER_CLIENT = 3;
+const PLAYER_TIMEOUT_MS = 2000;
+/** Attempts per client on transient failures (Spotless retries 3×; 2 here bounds dead latency). */
+const MAX_ATTEMPTS_PER_CLIENT = 2;
 /** Backoff between retries, ~500ms (Spotless's 500ms × 2). */
 const RETRY_BACKOFF_MS = 500;
-/** Soft deadline for the whole resolve (Vercel Hobby cap is 10s). */
-const RESOLVE_DEADLINE_MS = 9000;
+/** Soft deadline for the whole resolve — degrade fast, never stall the tap. */
+const RESOLVE_DEADLINE_MS = 3500;
+/** After an all-clients bot-check, answer instantly for this long. */
+const BOT_LATCH_MS = 120 * 1000;
 
 // ── request/response types (no @vercel/node dependency) ───────────────────
 
@@ -198,7 +223,19 @@ function parseWebConfig(text: string): { visitorData: string; webRemixVersion: s
   return { visitorData, webRemixVersion };
 }
 
-async function fetchWebConfig(): Promise<{ visitorData: string; webRemixVersion: string | null }> {
+let webConfigInFlight: Promise<{ visitorData: string; webRemixVersion: string | null }> | null =
+  null;
+
+function fetchWebConfig(): Promise<{ visitorData: string; webRemixVersion: string | null }> {
+  // The parallel client walk asks for the anon + session tokens at
+  // once; share one sw.js_data round trip between them.
+  webConfigInFlight ??= fetchWebConfigOnce().finally(() => {
+    webConfigInFlight = null;
+  });
+  return webConfigInFlight;
+}
+
+async function fetchWebConfigOnce(): Promise<{ visitorData: string; webRemixVersion: string | null }> {
   const response = await fetch(SW_JS_DATA_URL, {
     headers: {
       'User-Agent': WEB_UA,
@@ -322,7 +359,7 @@ function isTransient(outcome: PlayerAttemptOutcome): boolean {
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * One client, with retries on transient failures (3 attempts, ~500ms
+ * One client, with retries on transient failures (2 attempts, ~500ms
  * backoff — Spotless's `post_inner` shape). A 200 (even UNPLAYABLE) is
  * final: the answer is about the video, not the transport.
  */
@@ -531,74 +568,126 @@ function isBotCheck(attempt: ProxyAttempt): boolean {
   return false;
 }
 
+/** Module-scope bot-check latch (warm invocations only). */
+let botLatchedUntil = 0;
+
 async function resolveDirectStreamUrl(videoId: string): Promise<ResolveResult> {
   const startedAt = Date.now();
   const deadlineAt = startedAt + RESOLVE_DEADLINE_MS;
   const attempts: ProxyAttempt[] = [];
   let visitorDataRefreshed = false;
 
-  const tryClients = async (forceRefresh: boolean): Promise<ResolveResult | null> => {
-    for (const client of CLIENTS) {
-      if (Date.now() >= deadlineAt) break;
-      // The anon token for clients that never log in, the session token
-      // for WEB_REMIX (Spotless `visitor_for`).
-      const visitorData = await getVisitorData(!client.loginSupported, forceRefresh).catch(
-        () => null,
-      );
-      if (visitorData === null) {
-        attempts.push({
-          client: client.key,
-          contentType: 'application/json',
-          httpStatus: null,
-          status: null,
-          reason: 'no visitorData (sw.js_data fetch failed)',
-          ms: 0,
-        });
-        continue;
-      }
-      const { attempt, json } = await playerAttempt(
-        client,
-        videoId,
-        visitorData,
-        deadlineAt,
-      );
-      attempts.push(attempt);
-      if (attempt.status !== 'OK' || !json) continue;
-      const picked = pickDirectAudioFormat(json.streamingData);
+  if (Date.now() < botLatchedUntil) {
+    const retryAfterSeconds = Math.ceil((botLatchedUntil - Date.now()) / 1000);
+    throw Object.assign(
+      new Error(
+        "InnerTube bot-checked this deployment's IP (latched); falling through immediately",
+      ),
+      {
+        attempts: [
+          {
+            client: 'latch',
+            contentType: 'application/json' as const,
+            httpStatus: null,
+            status: 'LOGIN_REQUIRED',
+            reason: "Sign in to confirm you're not a bot (latched)",
+            ms: 0,
+          },
+        ],
+        botChecked: true,
+        retryAfterSeconds,
+      },
+    );
+  }
+
+  const tryClients = async (
+    forceRefresh: boolean,
+  ): Promise<{ result: ResolveResult | null; walk: ProxyAttempt[] }> => {
+    // Race the clients in parallel — the bot-check answer is ~60–100ms
+    // per client, so a sequential walk only multiplies dead latency.
+    // The winner is still picked in registry order (VISIONOS first).
+    const settled = await Promise.all(
+      CLIENTS.map(async (client) => {
+        if (Date.now() >= deadlineAt) return null;
+        const visitorData = await getVisitorData(!client.loginSupported, forceRefresh).catch(
+          () => null,
+        );
+        if (visitorData === null) {
+          return {
+            client,
+            attempt: {
+              client: client.key,
+              contentType: 'application/json' as const,
+              httpStatus: null,
+              status: null,
+              reason: 'no visitorData (sw.js_data fetch failed)',
+              ms: 0,
+            },
+            json: null,
+          };
+        }
+        const { attempt, json } = await playerAttempt(client, videoId, visitorData, deadlineAt);
+        return { client, attempt, json };
+      }),
+    );
+    const walk: ProxyAttempt[] = [];
+    for (const entry of settled) {
+      if (!entry) continue;
+      walk.push(entry.attempt);
+      attempts.push(entry.attempt);
+    }
+    for (const entry of settled) {
+      if (!entry || entry.attempt.status !== 'OK' || !entry.json) continue;
+      const picked = pickDirectAudioFormat(entry.json.streamingData);
       if (!picked) continue;
-      const streamingData = json.streamingData as { expiresInSeconds?: unknown } | undefined;
-      const video = pickDirectVideoFormat(json.streamingData);
+      const streamingData = entry.json.streamingData as
+        | { expiresInSeconds?: unknown }
+        | undefined;
+      const video = pickDirectVideoFormat(entry.json.streamingData);
       return {
-        url: picked.url,
-        itag: picked.itag,
-        client: client.key,
-        expiresInSeconds:
-          typeof streamingData?.expiresInSeconds === 'string'
-            ? streamingData.expiresInSeconds
-            : null,
-        attempts: [...attempts],
-        visitorDataRefreshed,
-        videoUrl: video?.url ?? null,
-        videoItag: video?.itag ?? null,
-        hasVideo: hasVideoInResponse(json),
+        walk,
+        result: {
+          url: picked.url,
+          itag: picked.itag,
+          client: entry.client.key,
+          expiresInSeconds:
+            typeof streamingData?.expiresInSeconds === 'string'
+              ? streamingData.expiresInSeconds
+              : null,
+          attempts: [...attempts],
+          visitorDataRefreshed,
+          videoUrl: video?.url ?? null,
+          videoItag: video?.itag ?? null,
+          hasVideo: hasVideoInResponse(entry.json),
+        },
       };
     }
-    return null;
+    return { result: null, walk };
   };
 
   const first = await tryClients(false);
-  if (first) return first;
+  if (first.result) return first.result;
+  let lastWalk = first.walk;
   // Every client bot-checked: the visitorData may be stale — refresh
   // both tokens once and retry (Spotless refreshes the anon token on
   // exactly this signal).
   if (attempts.some(isBotCheck) && Date.now() < deadlineAt) {
     visitorDataRefreshed = true;
     const second = await tryClients(true);
-    if (second) return second;
+    if (second.result) return second.result;
+    lastWalk = second.walk;
   }
+  // All clients bot-checked even after a visitor refresh: this is the
+  // deployment IP, not the video. Latch it so the next plays degrade
+  // instantly instead of re-asking YouTube the same question.
+  const botChecked =
+    lastWalk.length === CLIENTS.length && lastWalk.every(isBotCheck);
+  if (botChecked) botLatchedUntil = Date.now() + BOT_LATCH_MS;
   const lastReason = attempts[attempts.length - 1]?.reason ?? 'no client resolved';
   throw Object.assign(new Error(`InnerTube could not resolve a stream URL: ${lastReason}`), {
     attempts,
+    botChecked,
+    ...(botChecked ? { retryAfterSeconds: BOT_LATCH_MS / 1000 } : {}),
   });
 }
 
@@ -638,9 +727,16 @@ export default async function handler(req: ProxyRequest, res: ProxyResponse): Pr
   } catch (error) {
     const attempts =
       (error as { attempts?: ProxyAttempt[] }).attempts ?? [];
+    const botChecked = (error as { botChecked?: boolean }).botChecked === true;
+    const retryAfterSeconds = (error as { retryAfterSeconds?: number }).retryAfterSeconds;
+    if (botChecked && retryAfterSeconds) {
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+    }
     res.status(502).json({
       error: error instanceof Error ? error.message : 'InnerTube resolve failed',
       attempts,
+      botChecked,
+      ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
     });
   }
 }

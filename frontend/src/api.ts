@@ -155,13 +155,14 @@ export function streamUrl(videoId: string): string {
  *
  * A track is playable when it is in EITHER server's cache, so the player
  * falls back to the other one instead of giving up: if the primary stream
- * is the demo server, the fallback is our own server (its Telegram cache),
+ * is the regional relay, the fallback is our own server (its Telegram cache),
  * and if the primary is our own server (or a custom override), the
- * fallback is the demo server (its much larger cache). Returns null when
+ * fallback is the Frankfurt regional server. (The old upstream demo
+ * relay died with 502s and was not ours to fix, 2026-12-13.) Returns null when
  * both would be the same server, so there is nothing to fall back to.
  */
 export function streamFallbackUrl(videoId: string): string | null {
-  const demo = 'https://api-carmen-v1.syr.qzz.io';
+  const demo = 'https://carmen-api-eu.onrender.com';
   const primary = streamUrl(videoId);
   const primaryBase = primary.replace(/\/stream\?.*$/, '');
   if (primaryBase === trimBase(demo)) {

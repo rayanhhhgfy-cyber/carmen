@@ -2092,18 +2092,35 @@ def resolve_stream_url_invidious(
     companion answers 403 (proven live 2026-12-13).
     """
     skip = skip or set()
-    for host in _invidious_instances():
+    # Proven instance first: the public list is long and mostly dead for
+    # latest_version, so walking it in list order burns the whole stream
+    # deadline before reaching a host that answers (proven locally
+    # 2026-12-13: 50s timeout, never reached the working instance).
+    hosts = _invidious_instances()
+    hosts.sort(key=lambda h: h not in _INVIDIOUS_DEFAULTS)
+    for host in hosts:
         client = f"invidious:{host}"
         if client in skip:
             continue
-        return StreamTarget(
-            f"https://{host}/latest_version?id={video_id}&itag=140&local=true",
-            {
-                "User-Agent": _INVIDIOUS_UA,
-                "Referer": f"https://{host}/watch?v={video_id}",
-            },
-            client,
-        )
+        url = f"https://{host}/latest_version?id={video_id}&itag=140&local=true"
+        headers = {
+            "User-Agent": _INVIDIOUS_UA,
+            "Referer": f"https://{host}/watch?v={video_id}",
+        }
+        # Probe one byte before naming the instance: a dead/blocked
+        # instance must fail here in seconds, not inside the relay.
+        try:
+            req = Request(url, headers={**headers, "Range": "bytes=0-0"})
+            with urlopen(req, timeout=8) as resp:  # noqa: S310
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if resp.status not in (200, 206) or not ctype.startswith("audio/"):
+                    log.debug("Invidious %s probe rejected: %s %s", host, resp.status, ctype)
+                    continue
+                resp.read(1)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Invidious %s probe failed: %s", host, exc)
+            continue
+        return StreamTarget(url, headers, client)
     raise ValueError("no Invidious instance available")
 
 
@@ -2147,9 +2164,22 @@ def resolve_stream_url(
     if memoized is not None:
         raise memoized
 
-    # Main tier: direct InnerTube (fast, one POST per client). When it
-    # answers, the URL is cached exactly like a ladder URL below, so the
-    # relay and the download path both benefit.
+    # Invidious tier FIRST: every datacenter IP we own is bot-checked by
+    # YouTube, so the InnerTube walk below burns tens of seconds failing
+    # before this tier is reached (proven 2026-12-13: local /stream hit
+    # the 50s deadline without ever trying the working instance). The
+    # probe inside resolve_stream_url_invidious makes a dead instance
+    # fail in seconds; the relay still validates and tees to cache.
+    try:
+        target = resolve_stream_url_invidious(video_id, skip)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Invidious tier unavailable for %s: %s", video_id, exc)
+    else:
+        _forget_stream_failure(video_id)
+        return target
+
+    # InnerTube tier: fast when YouTube answers our IP again. When it
+    # answers, the URL is cached exactly like a ladder URL below.
     try:
         target = resolve_stream_url_innertube(video_id, skip)
     except DurationLimitExceeded:
@@ -2167,20 +2197,17 @@ def resolve_stream_url(
             )
         return target
 
-    # Invidious tier: our own IPs are bot-checked, a public instance's
-    # companion usually is not. The relay validates what comes back, and
-    # a rejected instance lands in `skip`, so the next call names the
-    # next instance before the yt-dlp ladder grinds.
-    try:
-        target = resolve_stream_url_invidious(video_id, skip)
-    except Exception as exc:  # noqa: BLE001
-        log.debug("Invidious tier unavailable for %s: %s", video_id, exc)
-    else:
-        return target
-
     last_error: Exception | None = None
     permanent = 0
+    attempts = 0
     for client in _client_order():
+        # Cap the ladder: Invidious + InnerTube already failed, and each
+        # yt-dlp client costs ~10s on a bot-checked IP. Three attempts
+        # prove the point; grinding all clients eats the 50s budget and
+        # the player never reaches its next server.
+        if attempts >= 3:
+            break
+        attempts += 1
         if client in skip:
             continue
         try:

@@ -53,19 +53,23 @@ export const PLAYBACK_SOURCE_LABELS: Record<PlaybackSourceId, string> = {
   musicVideoEmbed: 'Music Video · YouTube',
 };
 
-/** Host of the demo/relay server (see `api.ts`: `streamFallbackUrl`). */
-export const DEMO_RELAY_HOST = 'api-carmen-v1.syr.qzz.io';
+/** Host of the Frankfurt regional relay server (see `api.ts`: `streamFallbackUrl`). */
+export const DEMO_RELAY_HOST = 'carmen-api-eu.onrender.com';
 
 /** Host of Rayyan's Render server (see `api.ts`: `streamUrl`). */
 export const RENDER_HOST = 'carmen-api.onrender.com';
 
 /**
- * Which server a `/stream` URL belongs to: the demo host is the relay,
+ * Which server a `/stream` URL belongs to: the regional host is the relay,
  * the Render host is the user's own Carmen server, and any other host
  * is a custom Settings override ("Carmen Server"). An unparseable URL
  * is treated as the user's own server, never the relay.
  */
 export function playbackSourceForStreamUrl(url: string): PlaybackSourceId {
+  // The same-origin backup relay is a RELATIVE url — check it before
+  // URL parsing, or it throws, lands in the catch, and the badge
+  // dishonestly reads "Render Relay" for the backup leg.
+  if (url.startsWith('/api/stream')) return 'invidious';
   let host = '';
   try {
     host = new URL(url).hostname.toLowerCase();
@@ -73,7 +77,7 @@ export function playbackSourceForStreamUrl(url: string): PlaybackSourceId {
     return 'carmen';
   }
   if (host === DEMO_RELAY_HOST) return 'relay';
-  if (url.startsWith('/api/stream') || host.endsWith('chocolatemoo53.com')) return 'invidious';
+  if (host.endsWith('chocolatemoo53.com')) return 'invidious';
   if (host === RENDER_HOST) return 'carmen';
   return 'custom';
 }

@@ -2,8 +2,9 @@
  * InnerTube stream resolution through the app's own same-origin proxy —
  * the browser NEVER calls YouTube cross-origin again.
  *
- * PARKED 2026-12-06 — the proxy is OUT of the web playback chain.
- * Live verdict (curled from the deployed endpoint): Vercel's IPs are
+ * PARKED 2026-12-06, RE-VERIFIED 2026-12-13 — the proxy is OUT of
+ * the web playback chain. Live verdict (curled from the deployed
+ * endpoint, Al-Mulk + Kifak Inta): Vercel's IPs are
  * bot-checked for anonymous /player calls GENERALLY, not just for one
  * song — Kifak Inta AND Nassam (which plays fine via Render) both fail
  * on all three clients, twice (VISIONOS UNPLAYABLE, TVHTML5_SIMPLY
@@ -150,8 +151,8 @@ export const INNERTUBE_ORIGIN = 'https://music.youtube.com';
  */
 export const INNERTUBE_PROXY_URL = '/api/innertube/player';
 
-/** The proxy caps its own resolve at ~9s; the browser waits a little longer. */
-export const INNERTUBE_PROXY_TIMEOUT_MS = 20000;
+/** The proxy caps its own resolve at ~3.5s; the browser waits a little longer. */
+export const INNERTUBE_PROXY_TIMEOUT_MS = 5000;
 
 /**
  * PARKED 2026-12-06 — the same-origin proxy is out of the web playback

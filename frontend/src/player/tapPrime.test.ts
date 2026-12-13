@@ -38,7 +38,7 @@ describe('matchesTapPrime', () => {
       matchesTapPrime(
         PRIME,
         'abc123',
-        'https://api-carmen-v1.syr.qzz.io/stream?vidId=abc123',
+        'https://carmen-api-eu.onrender.com/stream?vidId=abc123',
       ),
     ).toBe(false);
   });

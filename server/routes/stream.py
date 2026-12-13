@@ -38,8 +38,12 @@ CHAT_ID = os.environ.get("CHAT_ID")
 # server cannot extract a song itself (its datacenter IP is bot-checked by
 # YouTube). The demo has a much larger Telegram cache and/or a clean IP, so
 # a song missing here usually plays there. Override with DEMO_STREAM_BASE.
+# The old upstream demo (api-carmen-v1.syr.qzz.io) is dead for streams
+# (502, proven 2026-12-13) and is not ours to fix, so the relay leg
+# points at our own Frankfurt regional server instead; that deployment
+# relays to itself and is skipped by the self-check below.
 DEMO_STREAM_BASE = os.environ.get(
-    "DEMO_STREAM_BASE", "https://api-carmen-v1.syr.qzz.io"
+    "DEMO_STREAM_BASE", "https://carmen-api-eu.onrender.com"
 ).rstrip("/")
 
 # How long the demo relay may take to answer with response headers before
@@ -629,10 +633,20 @@ async def _proxy_audio(
     if range_header:
         upstream_headers["Range"] = range_header
 
-    client = httpx.AsyncClient(
-        follow_redirects=True,
-        timeout=httpx.Timeout(20.0, read=120.0),
-    )
+    try:
+        client = httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=httpx.Timeout(20.0, read=120.0),
+        )
+    except ValueError:
+        # A stray proxy env (IPv6 literal in NO_PROXY) makes httpx die
+        # with "Invalid port" before any byte moves; Carmen servers
+        # reach the CDN directly, so ignore the environment then.
+        client = httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=httpx.Timeout(20.0, read=120.0),
+            trust_env=False,
+        )
 
     async def _send_headers() -> httpx.Response:
         """Response headers for the current upstream_headers, bounded."""
@@ -1048,18 +1062,10 @@ async def _stream_uncached(
     # real download attempt: yt-dlp fetches with its own headers).
     extract_failed: set = set()
 
-    # Demo relay FIRST, before any local yt-dlp extraction: this server's
-    # datacenter IP is bot-checked by YouTube, so resolving a stream URL
-    # locally burns 20-40s across player clients before failing — and the
-    # demo (clean IP and/or a big cache) is what answers anyway. Trying it
-    # first makes an uncached song start in seconds instead of a minute.
-    # If the demo also fails, fall through to the local clients below.
-    relayed = await _demo_relay(request, vid_id)
-    if relayed is not None:
-        debuglog.tier(vid_id, "demo-relay", started, "demo", log)
-        _spawn_play_ensure(vid_id)
-        return relayed
-
+    # No relay-first anymore: the old demo is dead (502) and waiting on
+    # it burned 12s of the 50s budget before the working Invidious tier
+    # inside resolve_stream_url was even tried. The regional relay
+    # remains a last resort in the failure paths below.
     # 3) relay through the server
     while len(skip) <= len(STREAM_CLIENTS) + 8:  # + Invidious instances
         try:
