@@ -4,7 +4,7 @@
 import { getSettingsSnapshot } from './settings/store';
 import type { LyricsProvider } from './types/models';
 
-const ENV_BASE = import.meta.env.VITE_API_BASE || 'https://carmen-api.onrender.com';
+const ENV_BASE = import.meta.env.VITE_API_BASE || 'https://api-carmen-v1.syr.qzz.io';
 
 function trimBase(value: unknown): string {
   return String(value || '').replace(/\/+$/, '');
@@ -14,7 +14,7 @@ function trimBase(value: unknown): string {
  * Base URL of the backend, without a trailing slash.
  *
  * Resolved per request so the "Server URL" override in Settings applies
- * without a restart (falls back to `VITE_API_BASE`, then Rayyan's Render server).
+ * without a restart (falls back to `VITE_API_BASE`, then the working Carmen server (Render servers suspended 2026-12-30)).
  */
 export function apiBase(): string {
   const override = getSettingsSnapshot().apiBase;
@@ -137,14 +137,14 @@ export async function apiPostJson(path: string, body: unknown, signal?: AbortSig
 
 /** Absolute URL of the proxied audio stream for a video. */
 export function streamUrl(videoId: string): string {
-  // Streams default to our own Render server (Rayyan's choice, 2026-12-06):
+  // Streams default to the working Carmen server (Render suspended 2026-12-30, repointed):
   // it has the latest fixes (InnerTube tier, authenticated retry, warning
   // logs) and its own YouTube cookies. The demo server stays the automatic
   // fallback via streamFallbackUrl() when the primary fails. Set
   // VITE_STREAM_BASE to override, and the Settings "Server URL" override
   // still wins over both when it is set.
   const streamBase =
-    import.meta.env.VITE_STREAM_BASE || 'https://carmen-api.onrender.com';
+    import.meta.env.VITE_STREAM_BASE || 'https://api-carmen-v1.syr.qzz.io';
   const override = getSettingsSnapshot().apiBase;
   const base = trimBase(override) || trimBase(streamBase);
   return `${base}/stream?vidId=${encodeURIComponent(videoId)}`;
@@ -162,7 +162,7 @@ export function streamUrl(videoId: string): string {
  * both would be the same server, so there is nothing to fall back to.
  */
 export function streamFallbackUrl(videoId: string): string | null {
-  const demo = 'https://carmen-api-eu.onrender.com';
+  const demo = 'https://api-carmen-v1.syr.qzz.io';
   const primary = streamUrl(videoId);
   const primaryBase = primary.replace(/\/stream\?.*$/, '');
   if (primaryBase === trimBase(demo)) {
