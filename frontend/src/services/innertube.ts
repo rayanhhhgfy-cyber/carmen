@@ -2,6 +2,13 @@
  * InnerTube stream resolution through the app's own same-origin proxy —
  * the browser NEVER calls YouTube cross-origin again.
  *
+ * RE-ENABLED 2026-12-30 per Rayan: try the original YouTube Music
+ * player route FIRST, then fall back to the backend /stream (Render
+ * servers suspended that day, fallback repointed to the working
+ * Carmen server). Live re-test 2026-12-30: proxy answered 502
+ * bot-checked in ~1.7s with a 120s latch, so repeat plays fall
+ * through fast; songs that do resolve play direct.
+ *
  * PARKED 2026-12-06, RE-VERIFIED 2026-12-13 — the proxy is OUT of
  * the web playback chain. Live verdict (curled from the deployed
  * endpoint, Al-Mulk + Kifak Inta): Vercel's IPs are
@@ -165,7 +172,7 @@ export const INNERTUBE_PROXY_TIMEOUT_MS = 5000;
  * path) — the proxy function stays deployed and the whole resolve
  * below stays intact as the re-enable path.
  */
-export const INNERTUBE_PROXY_PARKED = true;
+export const INNERTUBE_PROXY_PARKED = false;
 
 /** One `/player` attempt, kept for diagnostics (mirrors the server tier's per-client log lines). */
 export interface InnertubeAttempt {
