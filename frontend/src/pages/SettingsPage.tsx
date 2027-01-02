@@ -1106,13 +1106,12 @@ export default function SettingsPage() {
                       </p>
                       {mode === 'auto' && (
                         <span className="block text-xs leading-[1.4] text-muted">
-                          YouTube Music first, Render Relay when direct playback is blocked
+                          Main Server first, Carmen servers only if it fails
                         </span>
                       )}
                       {mode === 'ytmusic' && (
                         <span className="block text-xs leading-[1.4] text-muted">
-                          Direct from YouTube Music, no relay — browsers block direct
-                          playback, so on this website it falls back to Render Relay
+                          Main Server first on this website, Carmen servers only if it fails
                         </span>
                       )}
                       {mode === 'render' && (

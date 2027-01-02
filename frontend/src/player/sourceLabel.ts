@@ -40,7 +40,7 @@ export const PLAYBACK_SOURCE_LABELS: Record<PlaybackSourceId, string> = {
   relay: 'Relay Server',
   direct: 'YouTube Music',
   custom: 'Carmen Server',
-  invidious: 'Backup Server',
+  invidious: 'Main Server',
   podcast: 'Podcast',
   audiobook: 'Audiobook',
   /**

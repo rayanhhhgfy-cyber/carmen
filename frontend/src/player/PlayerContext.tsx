@@ -149,6 +149,7 @@ function remoteSourceFor(videoId: string): AudioSource {
   const source = pickSyncRemoteSource(getSettingsSnapshot().playbackSourceMode, {
     cachedDirectUrl: getCachedDirectUrl(videoId)?.url ?? null,
     renderUrl: primary,
+    backupUrl: invidiousStreamUrl(videoId),
   });
   // Every web mode ends on the relay leg, so the pick is never null
   // here — the fallback only guards a future mode with no legs at all.
@@ -1604,12 +1605,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       element.load();
       return;
     }
-    void resolveDirectStreamUrl(track.videoId).then((direct) => {
-      const current = preloadRef.current;
-      if (!current || current.videoId !== track.videoId || current.element !== element) return;
-      element.src = direct?.url ?? streamUrl(track.videoId);
-      element.load();
-    });
+    // Main Server first (see remoteSourceFor): warm the exact leg the
+    // player will prime with, not a fallback.
+    element.src = invidiousStreamUrl(track.videoId);
+    element.load();
   }, [buildNext, repeat]);
 
   const previous = useCallback(() => {
@@ -2030,6 +2029,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // mode skips this entirely — it never attempts a direct resolve.
       if (
         source.kind === 'stream' &&
+        source.url !== invidiousStreamUrl(current.videoId) &&
         !primedByTap &&
         shouldAttemptDirectResolve(getSettingsSnapshot().playbackSourceMode)
       ) {
@@ -2431,6 +2431,25 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             const attempt = audio.play();
             if (attempt) attempt.catch(() => setBuffering(false));
             armWatchdog(backupSource);
+            return;
+          }
+        } catch {
+          /* fall through to the error below */
+        }
+      }
+      if (source.url === backup) {
+        // Main Server failed: fall back to the Carmen servers.
+        try {
+          if (audio) {
+            const primarySource: AudioSource = { url: streamUrl(videoId), kind: 'stream' };
+            sourceRef.current = primarySource;
+            setPlaybackSource(playbackSourceForAudioSource(primarySource));
+            setBuffering(true);
+            audio.src = primarySource.url;
+            audio.load();
+            const attempt = audio.play();
+            if (attempt) attempt.catch(() => setBuffering(false));
+            armWatchdog(primarySource);
             return;
           }
         } catch {

@@ -10,7 +10,6 @@ import DiscoverPage from './pages/DiscoverPage';
 import HomePage from './pages/HomePage';
 import LibraryPage from './pages/LibraryPage';
 import ManageDownloadsPage from './pages/ManageDownloadsPage';
-import PodcastsPage from './pages/PodcastsPage';
 import QueuePage from './pages/QueuePage';
 import SearchPage from './pages/SearchPage';
 import SettingsPage from './pages/SettingsPage';
@@ -99,7 +98,6 @@ export default function App() {
               <Route path="search" element={<SearchPage />} />
               <Route path="queue" element={<QueuePage />} />
               <Route path="library" element={<LibraryPage />} />
-              <Route path="podcasts" element={<PodcastsPage />} />
               <Route path="audiobooks" element={<AudiobooksPage />} />
               <Route path="discover" element={<DiscoverPage />} />
               <Route path="stats" element={<StatsPage />} />

@@ -74,9 +74,9 @@ async function fetchAudioOnce(
     // Primary server, then the other Carmen server, then the same-origin
     // backup relay — a download must not die on one bot-checked server.
     const candidates = [
+      invidiousStreamUrl(videoId),
       streamUrl(videoId),
       streamFallbackUrl(videoId),
-      invidiousStreamUrl(videoId),
       `/api/stream?vidId=${encodeURIComponent(videoId)}`,
     ].filter((u): u is string => Boolean(u));
     let lastResponse: Response | null = null;

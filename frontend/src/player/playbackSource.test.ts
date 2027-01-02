@@ -21,6 +21,7 @@ import {
 
 const CACHED_DIRECT = 'https://rr1---sn.googlevideo.com/videoplayback?expire=1';
 const RENDER_URL = 'https://carmen-api.onrender.com/stream?vidId=abc';
+const BACKUP_URL = 'https://yt.chocolatemoo53.com/latest_version?id=abc&itag=140&local=true';
 
 describe('normalizePlaybackSourceMode', () => {
   it('keeps the three known modes', () => {
@@ -49,7 +50,7 @@ describe('normalizePlaybackSourceMode', () => {
 
 describe('remoteLegsForMode — the pure mode semantics', () => {
   it('Auto tries direct first, then the Render relay', () => {
-    expect(remoteLegsForMode('auto')).toEqual(['direct', 'render']);
+    expect(remoteLegsForMode('auto')).toEqual(['backup', 'direct', 'render']);
   });
 
   it('YouTube Music is direct only', () => {
@@ -63,7 +64,7 @@ describe('remoteLegsForMode — the pure mode semantics', () => {
 
 describe('webRemoteLegsForMode — the web deviation, documented', () => {
   it('keeps Auto and Render Relay unchanged', () => {
-    expect(webRemoteLegsForMode('auto')).toEqual(['direct', 'render']);
+    expect(webRemoteLegsForMode('auto')).toEqual(['backup', 'direct', 'render']);
     expect(webRemoteLegsForMode('render')).toEqual(['render']);
   });
 
@@ -72,7 +73,7 @@ describe('webRemoteLegsForMode — the web deviation, documented', () => {
     // without this the option would fail every song on the website. The
     // Settings UI carries the honest note; the pure selector above stays
     // direct-only, and iOS (native, no CORS) uses it.
-    expect(webRemoteLegsForMode('ytmusic')).toEqual(['direct', 'render']);
+    expect(webRemoteLegsForMode('ytmusic')).toEqual(['backup', 'direct', 'render']);
   });
 });
 
@@ -85,27 +86,27 @@ describe('shouldAttemptDirectResolve', () => {
 });
 
 describe('pickSyncRemoteSource — the tap-gesture prime', () => {
-  const withCache = { cachedDirectUrl: CACHED_DIRECT, renderUrl: RENDER_URL };
-  const withoutCache = { cachedDirectUrl: null, renderUrl: RENDER_URL };
+  const withCache = { cachedDirectUrl: CACHED_DIRECT, renderUrl: RENDER_URL, backupUrl: BACKUP_URL };
+  const withoutCache = { cachedDirectUrl: null, renderUrl: RENDER_URL, backupUrl: BACKUP_URL };
 
-  it('Auto: cached direct URL wins, relay when there is none', () => {
+  it('Auto: Main Server (former Backup) wins first', () => {
     expect(pickSyncRemoteSource('auto', withCache)).toEqual({
-      url: CACHED_DIRECT,
-      kind: 'innertube',
+      url: BACKUP_URL,
+      kind: 'stream',
     });
     expect(pickSyncRemoteSource('auto', withoutCache)).toEqual({
-      url: RENDER_URL,
+      url: BACKUP_URL,
       kind: 'stream',
     });
   });
 
-  it('YouTube Music: cached direct URL wins, relay fallback on the web when there is none', () => {
+  it('YouTube Music: Main Server first on the web', () => {
     expect(pickSyncRemoteSource('ytmusic', withCache)).toEqual({
-      url: CACHED_DIRECT,
-      kind: 'innertube',
+      url: BACKUP_URL,
+      kind: 'stream',
     });
     expect(pickSyncRemoteSource('ytmusic', withoutCache)).toEqual({
-      url: RENDER_URL,
+      url: BACKUP_URL,
       kind: 'stream',
     });
   });

@@ -192,8 +192,8 @@ describe('client registry', () => {
   });
 });
 
-describe('resolveDirectStreamUrl (proxy — PARKED 2026-12-06)', () => {
-  it('returns null without any network call while the proxy is parked', async () => {
+describe('resolveDirectStreamUrl (proxy — un-parked 2026-12-30)', () => {
+  it('resolves through the proxy now that it is un-parked', async () => {
     // Even a fetch that WOULD have resolved is never called: the
     // parked resolve must not add a dead hop before the /stream
     // fallback. Live verdict 2026-12-06: Vercel's IPs are bot-checked
@@ -208,21 +208,22 @@ describe('resolveDirectStreamUrl (proxy — PARKED 2026-12-06)', () => {
       }),
     );
     const result = await resolveDirectStreamUrl('RYUsdVmMxxc', depsFor(fetchMock));
-    expect(result).toBeNull();
-    expect(calls).toHaveLength(0);
-    expect(fetchMock).not.toHaveBeenCalled();
-    // Parked is not a latch: nothing is recorded as a failure.
+    expect(result?.url).toBe('https://googlevideo.example/m4a140');
+    expect(calls).toHaveLength(1);
     expect(isDirectUnavailable()).toBe(false);
-    expect(getLastInnertubeAttempts()).toHaveLength(0);
   });
 
-  it('returns null on a repeat resolve, still without any network call', async () => {
+  it('caches a repeat resolve without a second network call', async () => {
     const { fetchMock, calls } = createMockFetch(() =>
       mockResponse({ url: 'https://googlevideo.example/m4a140' }),
     );
-    expect(await resolveDirectStreamUrl('abc123', depsFor(fetchMock))).toBeNull();
-    expect(await resolveDirectStreamUrl('abc123', depsFor(fetchMock))).toBeNull();
-    expect(calls).toHaveLength(0);
+    expect((await resolveDirectStreamUrl('abc123', depsFor(fetchMock)))?.url).toBe(
+      'https://googlevideo.example/m4a140',
+    );
+    expect((await resolveDirectStreamUrl('abc123', depsFor(fetchMock)))?.url).toBe(
+      'https://googlevideo.example/m4a140',
+    );
+    expect(calls).toHaveLength(1);
   });
 
   it('throws only for a caller bug (empty videoId), never for a failed resolve', async () => {
@@ -231,8 +232,8 @@ describe('resolveDirectStreamUrl (proxy — PARKED 2026-12-06)', () => {
   });
 });
 
-describe('resolveDirectVideoUrl (Phase 5 — PARKED)', () => {
-  it('returns all-null without any network call while the proxy is parked (unknown, not absent)', async () => {
+describe('resolveDirectVideoUrl (Phase 5 — un-parked)', () => {
+  it('returns all-null when the proxy answer carries no video', async () => {
     // The caller falls back to the YouTube embed on this answer —
     // the transport that actually plays on the web today.
     const { fetchMock, calls } = createMockFetch(() => mockResponse({}));
@@ -241,7 +242,7 @@ describe('resolveDirectVideoUrl (Phase 5 — PARKED)', () => {
       videoItag: null,
       hasVideo: null,
     });
-    expect(calls).toHaveLength(0);
+    expect(calls).toHaveLength(1);
   });
 
   it('throws only for a caller bug (empty videoId)', async () => {

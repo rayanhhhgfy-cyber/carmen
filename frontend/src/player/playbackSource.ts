@@ -3,7 +3,7 @@
  * Rayyan's order 2026-12-06).
  *
  * The setting names exactly three sources:
- *   - "Auto" — try YouTube Music first, fall back to Render Relay.
+ *   - "Auto" — Main Server first, then YouTube Music / Render Relay fallbacks.
  *   - "YouTube Music" — direct InnerTube `/player` (no relay).
  *   - "Render Relay" — his Render backend (`/stream`).
  *
@@ -48,7 +48,7 @@ export function normalizePlaybackSourceMode(value: unknown): PlaybackSourceMode 
 }
 
 /** One network leg a mode may try: direct InnerTube, or the Render relay. */
-export type RemoteLeg = 'direct' | 'render';
+export type RemoteLeg = 'backup' | 'direct' | 'render';
 
 /**
  * The remote legs for a mode, in try order — the platform-independent
@@ -63,7 +63,7 @@ export function remoteLegsForMode(mode: PlaybackSourceMode): RemoteLeg[] {
       return ['render'];
     case 'auto':
     default:
-      return ['direct', 'render'];
+      return ['backup', 'direct', 'render'];
   }
 }
 
@@ -75,7 +75,7 @@ export function remoteLegsForMode(mode: PlaybackSourceMode): RemoteLeg[] {
  * website. The Settings UI carries the honest note for it.
  */
 export function webRemoteLegsForMode(mode: PlaybackSourceMode): RemoteLeg[] {
-  if (mode === 'ytmusic') return ['direct', 'render'];
+  if (mode === 'ytmusic') return ['backup', 'direct', 'render'];
   return remoteLegsForMode(mode);
 }
 
@@ -97,9 +97,16 @@ export function shouldAttemptDirectResolve(mode: PlaybackSourceMode): boolean {
  */
 export function pickSyncRemoteSource(
   mode: PlaybackSourceMode,
-  resolve: { cachedDirectUrl: string | null; renderUrl: string },
+  resolve: { cachedDirectUrl: string | null; renderUrl: string; backupUrl?: string },
 ): AudioSource | null {
   const legs = webRemoteLegsForMode(mode);
+  // Rayan's order 2027-01-01: the former Backup Server is the main
+  // server now — the first Carmen leg does not work for him, and this
+  // leg is the one that actually played. Explicit Render Relay mode
+  // has no backup leg, so that choice is still honoured.
+  if (legs.includes('backup') && resolve.backupUrl) {
+    return { url: resolve.backupUrl, kind: 'stream' };
+  }
   if (legs.includes('direct') && resolve.cachedDirectUrl) {
     return { url: resolve.cachedDirectUrl, kind: 'innertube' };
   }
